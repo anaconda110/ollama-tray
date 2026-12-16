@@ -2,7 +2,7 @@
 
 本项目遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/) 与 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
-## [Unreleased]
+## [1.2.0] - 2026-12-16
 
 ### 新增
 - **额度历史图表窗口**：托盘菜单「额度历史」打开本地趋势图，直接读取 `quota-history*.jsonl`（含归档），绘制 5h 会话与每周额度曲线；支持 24h / 7d / 30d / 全部切换、重置点标记、当前窗口已用/峰值卡片、悬停查看采样值；原「打开历史数据」保留为「打开历史原始文件」。
@@ -74,7 +74,8 @@
 ### 安全
 - API Key 仅本机 safeStorage 加密存储，不落盘明文、不上传。
 
-[Unreleased]: https://github.com/anaconda110/ollama-tray/compare/v1.1.1...HEAD
+[Unreleased]: https://github.com/anaconda110/ollama-tray/compare/v1.2.0...HEAD
+[1.2.0]: https://github.com/anaconda110/ollama-tray/releases/tag/v1.2.0
 [1.1.1]: https://github.com/anaconda110/ollama-tray/releases/tag/v1.1.1
 [1.1.0]: https://github.com/anaconda110/ollama-tray/releases/tag/v1.1.0
 [1.0.0]: https://github.com/anaconda110/ollama-tray/releases/tag/v1.0.0
