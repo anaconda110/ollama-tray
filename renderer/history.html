@@ -1,0 +1,75 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Ollama Tray · 额度历史</title>
+  <link rel="stylesheet" href="history.css">
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <img class="logo" src="../assets/ollama-square.png" alt="Ollama">
+      <div class="titles">
+        <h1 data-i18n="historyTitle">额度历史</h1>
+        <p class="subtitle" data-i18n="historySubtitle">5h 会话 / 每周额度变化（本地快照）</p>
+      </div>
+    </div>
+    <div class="actions">
+      <span class="status" id="statusBadge"><i class="dot"></i><span id="statusText" data-i18n="loading">加载中…</span></span>
+      <div class="range-switch" id="rangeSwitch">
+        <button class="range-btn" data-range="24h">24h</button>
+        <button class="range-btn active" data-range="7d" data-i18n="range7d">7天</button>
+        <button class="range-btn" data-range="30d" data-i18n="range30d">30天</button>
+        <button class="range-btn" data-range="all" data-i18n="rangeAll">全部</button>
+      </div>
+      <button id="refreshBtn" class="btn" data-i18n="refresh">刷新</button>
+    </div>
+  </header>
+
+  <section class="summary">
+    <div class="card">
+      <div class="card-label" data-i18n="sumSession">当前 5h 已用</div>
+      <div class="card-num" id="sumSession">–</div>
+      <div class="card-sub" id="subSession"></div>
+    </div>
+    <div class="card">
+      <div class="card-label" data-i18n="sumWeekly">当前每周已用</div>
+      <div class="card-num" id="sumWeekly">–</div>
+      <div class="card-sub" id="subWeekly"></div>
+    </div>
+    <div class="card">
+      <div class="card-label" data-i18n="rangeSessionPeak">所选区间 5h 峰值</div>
+      <div class="card-num" id="rangeSessionPeak">–</div>
+      <div class="card-sub" id="subSessionPeak"></div>
+    </div>
+    <div class="card">
+      <div class="card-label" data-i18n="rangeWeeklyPeak">所选区间 周峰值</div>
+      <div class="card-num" id="rangeWeeklyPeak">–</div>
+      <div class="card-sub" id="subWeeklyPeak"></div>
+    </div>
+  </section>
+
+  <section class="chart-block">
+    <div class="chart-head">
+      <h2 class="block-title" data-i18n="chartTitle">额度变化曲线</h2>
+      <div class="legend">
+        <span class="legend-item"><i class="swatch swatch--session"></i><span data-i18n="legendSession">5h 会话</span></span>
+        <span class="legend-item"><i class="swatch swatch--weekly"></i><span data-i18n="legendWeekly">每周</span></span>
+        <span class="legend-item"><i class="swatch swatch--reset"></i><span data-i18n="legendReset">窗口边界 / 重置点</span></span>
+      </div>
+    </div>
+    <div class="chart-wrap" id="chartWrap">
+      <canvas id="historyChart"></canvas>
+      <div id="tooltip" class="tooltip" hidden></div>
+    </div>
+  </section>
+
+  <footer class="foot">
+    <span id="footNote"></span>
+    <span id="updatedText"></span>
+  </footer>
+
+  <script src="history.js"></script>
+</body>
+</html>

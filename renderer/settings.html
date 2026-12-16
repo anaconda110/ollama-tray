@@ -32,7 +32,18 @@
     </section>
 
     <section class="form" style="margin-top:16px; border-top:1px solid #f0eae8; padding-top:16px;">
-      <label data-i18n="newapiTitle" style="font-weight:600; display:block; margin-bottom:8px;">NewAPI 消耗明细（可选）</label>
+      <label data-i18n="prefsTitle" style="font-weight:600; display:block; margin-bottom:8px;">刷新设置</label>
+      <label for="refreshIntervalInput" data-i18n="refreshInterval">自动刷新间隔（秒，最小 10）</label>
+      <input id="refreshIntervalInput" type="number" min="10" step="1" value="60">
+      <label for="popupStaleInput" data-i18n="popupStale">弹窗打开时超过多久自动刷新（秒，最小 5）</label>
+      <input id="popupStaleInput" type="number" min="5" step="1" value="30">
+      <div class="actions">
+        <button id="prefsSaveBtn" class="btn btn--primary" data-i18n="prefsSave">保存刷新设置</button>
+      </div>
+    </section>
+
+    <section class="form" style="margin-top:16px; border-top:1px solid #f0eae8; padding-top:16px;">
+      <label data-i18n="newapiTitle" style="font-weight:600; display:block; margin-bottom:8px;">NewAPI 消耗明细（可选 · 实验性）</label>
       <label for="newapiUrlInput" data-i18n="newapiUrl">NewAPI 地址</label>
       <input id="newapiUrlInput" type="text" placeholder="http://192.168.6.229:3000" spellcheck="false" autocomplete="off">
       <label for="newapiUserInput" data-i18n="newapiUser">管理员账号</label>
@@ -40,7 +51,7 @@
       <label for="newapiPassInput" data-i18n="newapiPass">管理员密码</label>
       <input id="newapiPassInput" type="password" placeholder="••••••••" spellcheck="false" autocomplete="off">
       <div class="hint" data-i18n="newapiHint">
-        用于从 NewAPI 日志拉取按模型的实际 token/调用次数明细，进而按 Ollama Usage Level 权重估算额度成本。凭证仅存本机加密存储。NewAPI 价格不作参考。
+        可选实验功能：从 NewAPI 日志拉取按模型的 token/调用次数明细，仅作参考（legacy 套餐额度是窗口百分比口径，估算结果不等于官方账单）。凭证仅存本机加密存储。
       </div>
       <div class="actions">
         <button id="newapiSaveBtn" class="btn btn--primary" data-i18n="newapiSave">保存 NewAPI 配置</button>

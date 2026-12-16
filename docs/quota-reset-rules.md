@@ -1,8 +1,13 @@
 # Ollama Cloud 配额重置规律（实测分析）
 
-> 日期：2026-08-21（2026-10-07 更新：官方 API 改版后以 `resets_at` 为准）
-> 数据来源：用户连续多日观测 + `api.ollama.com/api/usage` / `api.ollama.com/api/balance` 实测
-> 结论：**5h 会话额度为「整点滚动窗口」，周额度为「每周一 00:00 UTC 固定重置」**
+> 日期：2026-08-21（2026-10-07 API 改版；2026-12-14 复测更新）
+> 数据来源：用户连续多日观测 + `api.ollama.com/api/usage` / `api.ollama.com/api/balance` 实测 + 2026-12-14 DeepSeek Harness 复测
+> 结论：**以 API 返回的 `resets_at` 为准**。周额度固定周一 00:00 UTC（北京 08:00）；5h 会话窗口相位由活动/API 决定，不能假定固定 epoch 整点网格。
+>
+> 2026-12-14 复测补充：
+> - 配额消耗主要由 **上下文 token** 驱动（约每次请求 0.01% + 每 1M token 0.18%；真实流量约 85% 来自 token），并非请求条数；
+> - legacy 老套餐的窗口额度**没有峰谷价差**，峰段（工作日 12:00–18:00 UTC）与谷段消耗相同；峰谷价只适用于新的 credits 套餐；
+> - 因此历史分析应按记录中的重置点（用量骤降）切窗，而不是按固定 5h 网格。
 
 ---
 
@@ -100,10 +105,11 @@ function nextMondayUtcReset(nowMs = Date.now()) {
 
 ## 四、实现要点（main.js `applyFixedResetAnchor`）
 
-- 优先采用 API 返回的 `resets_at`（`resetSource === 'api'`），锚点不再用于此场景
+- 优先采用 API 返回的 `resets_at`（`resetSource === 'api'`），此时不自行推算锚点
 - 无 `resets_at` 时回退：锚点持久化到 electron-store（`sessionAnchorMs` / `weeklyAnchorMs`）
 - 窗口重置靠 `usage` 大幅下降（>50%）检测（仅兜底路径）
-- 5h 用「旧锚点+5h」保持整点；weekly 用 `nextMondayUtcReset()` 固定周一
+- 5h 用「旧锚点+5h」保持相位；weekly 用 `nextMondayUtcReset()` 固定周一
+- `scripts/analyze-history.js` 按记录中的用量骤降 / 超过窗口时长的时间间隔切窗，自动合并 `quota-history*.jsonl` 归档文件
 
 ## 五、参考
 

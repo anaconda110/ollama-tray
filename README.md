@@ -11,13 +11,18 @@
 
 ## ✨ 功能
 
+核心定位：**记录和监控 Ollama Cloud 额度变化**。
+
 - 🖥 **系统托盘常驻**：悬停/点击托盘图标弹出用量卡片
 - 📊 **实时配额面板**：5h 会话 + 每周双进度条（credit 计划自动改显 USD 余额）
 - ⏳ **精确倒计时**：优先采用 API 权威 `resets_at`，无则按固定锚点推算（5h 整点网格 / 周额度周一 08:00 北京）
+- 🔔 **额度告警通知**：周额度达到 70% / 90% 时发系统通知（每个窗口只提醒一次）
+- 📈 **额度历史图表**：本地趋势图窗口展示 5h 会话 / 每周额度曲线，支持 24h / 7d / 30d / 全部、重置点标记、峰值与悬停采样值
 - 🎨 **托盘状态角标**：按每周配额自动变色（绿/橙/红/灰）
-- 🔄 **自动刷新**：60s 定时 + 弹出时智能刷新（超 30s 自动重拉）
+- 🔄 **自动刷新**：默认 60s 定时 + 弹出时智能刷新（默认超 30s 自动重拉），间隔可在设置页调整
 - 🔑 **API Key 模式**：`api.ollama.com/api/balance`（主）+ `/api/usage`（请求量），本机加密存储，自动读 Maka vault
-- 📈 **历史日志**：每次抓取记录 5h/周额度到 `quota-history.jsonl`
+- 📈 **历史日志**：每次抓取记录 5h/周额度到 `quota-history.jsonl`（超过 20MB 自动归档轮转）
+- 🧪 **可选实验功能**：NewAPI 消耗明细（成本）——需自建 NewAPI 网关并单独配置凭证，不参与核心额度监控；配置后才在托盘菜单显示入口
 - 🌍 **中英文**、🔓 **跨平台**、📦 **一键打包**
 
 ## 快速开始
@@ -26,23 +31,30 @@
 npm install
 npm start            # 启动
 npm test             # 单测
+node scripts/analyze-history.js   # 分析历史配额（自动合并归档文件）
 npm run shot         # popup UI 冒烟截图（可选）
 npm run build:win    # 打包 Windows（默认不发布）
 ```
 
+## 范围说明
+
+- **核心**：配额抓取、托盘状态、倒计时、告警通知、历史记录/归档/分析、刷新设置。
+- **可选实验**：NewAPI 消耗明细（成本）。legacy Pro 的额度是窗口百分比而非美元口径，且实际消耗以 token（尤其缓存 token）为主、无峰谷价；因此该页仅作为 token 分布/估算参考，不作为核心指标。模型 Usage Level 权重表不再作为核心成本口径。
+- 未配置 NewAPI 时，托盘菜单不显示消耗明细入口；相关凭证仍在设置页「NewAPI 消耗明细（可选 · 实验性）」中配置。
+
 ## 发布
 
-产物名带空格（`Ollama Tray Setup 1.1.1.exe`），而 `latest.yml` 引用的是连字符名
-（`Ollama-Tray-Setup-1.1.1.exe`）——自动更新器按后者取文件。手动上传 Release 资产时，
+产物名带空格（`Ollama Tray Setup 1.2.0.exe`），而 `latest.yml` 引用的是连字符名
+（`Ollama-Tray-Setup-1.2.0.exe`）。应用当前未内置自动更新器，`latest.yml` 由 electron-builder 生成留作发布/更新工具使用。手动上传 Release 资产时，
 **必须把文件名里的空格换成连字符**，否则 `latest.yml` 会指向一个不存在的文件。
 `gh release create` 会自动做这个替换，用它上传最省事：
 
 ```bash
 npm run build:win
-gh release create v1.1.1 \
-  "dist/Ollama Tray Setup 1.1.1.exe" \
-  "dist/Ollama Tray 1.1.1.exe" \
-  "dist/Ollama Tray Setup 1.1.1.exe.blockmap" \
+gh release create v1.2.0 \
+  "dist/Ollama Tray Setup 1.2.0.exe" \
+  "dist/Ollama Tray 1.2.0.exe" \
+  "dist/Ollama Tray Setup 1.2.0.exe.blockmap" \
   "dist/latest.yml"
 ```
 
@@ -69,9 +81,13 @@ CI 只构建并上传 artifact，不发布（`--publish never`）；发布由维
 ```
 ollama-tray/
 ├── main.js / preload.js
-├── lib/quota.js
-├── renderer/   # popup / settings / about
-├── scripts/    # gen-tray-icons.ps1
+├── lib/
+│   ├── quota.js    # 配额抓取与归一化（核心）
+│   ├── history.js  # 历史快照读取、重置切分与降采样（核心）
+│   ├── cost.js     # 成本分摊（实验）
+│   └── newapi.js   # NewAPI 数据源（实验）
+├── renderer/   # popup / settings / history / detail（实验） / about
+├── scripts/    # gen-tray-icons.ps1 / analyze-history.js / popup-shot.js
 ├── test/       # 单测
 ├── docs/       # 配额重置规律
 └── .github/    # CI + Issue/PR 模板

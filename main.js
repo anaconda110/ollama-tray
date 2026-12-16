@@ -1,10 +1,11 @@
-const { app, BrowserWindow, Tray, Menu, ipcMain, screen, nativeImage, safeStorage, shell, net } = require('electron');
+const { app, BrowserWindow, Tray, Menu, ipcMain, screen, nativeImage, safeStorage, shell, net, Notification } = require('electron');
 const path = require('path');
 const fs = require('fs');
 const Store = require('electron-store');
-const { fetchQuota, setSecureKey, getApiKey, initStore, setFetchImpl } = require('./lib/quota');
+const { fetchQuota, setSecureKey, getApiKey, initStore, setFetchImpl, validateApiKey } = require('./lib/quota');
 const newapi = require('./lib/newapi');
 const { computeCost } = require('./lib/cost');
+const historyLib = require('./lib/history');
 
 // 用 Chromium 网络栈替换 Node 全局 fetch：本机 Kaspersky TLS 拦截会让 Node 的 undici
 // fetch 对 api.ollama.com 间歇性抛 SELF_SIGNED_CERT_IN_CHAIN；net.fetch 走系统信任链，
@@ -48,6 +49,8 @@ const store = new Store({
     newapiPassword: { type: 'string', default: '' },
     /** 上次 Ollama usage 采样（用于计算 5h/周额度变化与成本分摊） */
     lastQuotaSnapshot: { type: 'object', default: {} },
+    /** 额度告警状态（按周窗口 reset_at 去重，避免重复弹通知） */
+    alertState: { type: 'object', default: {} },
   },
 });
 
@@ -85,7 +88,9 @@ let refreshTimer = null;
 // 失败指数退避：断网 / 限流时避免狂刷（30s→1m→2m→4m→8m→10m 封顶）
 let failCount = 0;
 let nextRetryAt = 0;
-let isRefreshing = false;
+let refreshPromise = null; // 并发守卫 + 让并发调用方共享同一次刷新结果
+let lastError = null; // 最近一次刷新失败原因（供 IPC / 弹窗读取）
+let lastTrayBounds = null; // 上次托盘图标位置（供 second-instance 弹窗定位）
 const OLLAMA_KEYS_URL = 'https://ollama.com/settings/keys';
 
 // ─── 固定锚点（滚动窗口 5h / 7d）────────────────────────
@@ -165,8 +170,30 @@ function log(msg) {
   try { fs.appendFileSync(LOG_FILE(), `[${new Date().toISOString()}] ${msg}\n`, 'utf8'); } catch {}
 }
 
+// 历史文件按大小轮转：当前文件超限时改名归档，保留旧数据供 analyze-history 读取
+const HISTORY_MAX_BYTES = 20 * 1024 * 1024;
+let lastRotateCheck = 0;
+function rotateHistoryIfNeeded(force = false) {
+  const now = Date.now();
+  if (!force && now - lastRotateCheck < 60_000) return;
+  lastRotateCheck = now;
+  try {
+    const f = HISTORY_FILE();
+    if (!fs.existsSync(f)) return;
+    const st = fs.statSync(f);
+    if (st.size < HISTORY_MAX_BYTES) return;
+    const stamp = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19);
+    const archive = path.join(app.getPath('userData'), `quota-history-${stamp}.jsonl`);
+    fs.renameSync(f, archive);
+    log(`history rotated size=${st.size} -> ${path.basename(archive)}`);
+  } catch (e) {
+    log(`history rotate failed: ${e}`);
+  }
+}
+
 function appendHistory(quota) {
   try {
+    rotateHistoryIfNeeded();
     const rec = {
       ts: Date.now(),
       iso: new Date().toISOString(),
@@ -185,7 +212,7 @@ function appendHistory(quota) {
   }
 }
 
-function openHistory() {
+function openHistoryFile() {
   const f = HISTORY_FILE();
   if (!fs.existsSync(f)) fs.writeFileSync(f, '', 'utf8');
   shell.openPath(f);
@@ -196,8 +223,9 @@ const I18N = {
   zh: {
     tooltip: 'Ollama · 用量',
     refresh: '立即刷新',
-    history: '打开历史数据',
-    detail: '消耗明细（成本）',
+    history: '额度历史',
+    historyFile: '打开历史原始文件',
+    detail: '消耗明细（实验性）',
     settings: '设置 API Key…',
     about: '关于',
     quit: '退出',
@@ -215,8 +243,9 @@ const I18N = {
   en: {
     tooltip: 'Ollama · Usage',
     refresh: 'Refresh Now',
-    history: 'Open history',
-    detail: 'Cost Detail',
+    history: 'Quota History',
+    historyFile: 'Open raw history file',
+    detail: 'Cost Detail (experimental)',
     settings: 'Set API Key…',
     about: 'About',
     quit: 'Quit',
@@ -238,6 +267,43 @@ function getLang() {
 }
 function t(key) {
   return (I18N[getLang()] || I18N.en)[key] || key;
+}
+
+// ─── 额度告警通知（周额度 >=70% / >=90%，按窗口 reset_at 去重）──────
+function showNotification(title, body) {
+  try {
+    if (!Notification.isSupported()) return;
+    new Notification({
+      title,
+      body,
+      icon: path.join(__dirname, 'assets', 'ollama-icon.png'),
+    }).show();
+  } catch (e) {
+    log(`notification failed: ${e && e.message ? e.message : e}`);
+  }
+}
+
+function maybeNotifyQuota(quota) {
+  const weekly = quota && quota.weekly;
+  if (!weekly || typeof weekly.used_pct !== 'number') return;
+  const resetAt = weekly.reset_at || '';
+  let state = store.get('alertState') || {};
+  if (!state || typeof state !== 'object' || state.weeklyResetAt !== resetAt) {
+    state = { weeklyResetAt: resetAt, alerted: [] };
+  }
+  const alerted = Array.isArray(state.alerted) ? state.alerted : [];
+  const crossed = [70, 90].filter((th) => weekly.used_pct >= th && !alerted.includes(th));
+  if (!crossed.length) return;
+  for (const th of crossed) alerted.push(th);
+  const top = Math.max(...crossed);
+  const zh = getLang() === 'zh';
+  showNotification(
+    zh ? 'Ollama 额度提醒' : 'Ollama quota alert',
+    zh
+      ? `每周额度已用 ${weekly.used_pct}%，已触发 ${top}% 提醒阈值`
+      : `Weekly quota at ${weekly.used_pct}% (crossed ${top}% alert threshold)`
+  );
+  store.set('alertState', { weeklyResetAt: resetAt, alerted });
 }
 
 // ─── 托盘图标（状态角标）────────────────────────────────
@@ -263,14 +329,19 @@ function updateTrayIcon(quota, errCode) {
   tray.setImage(loadTrayIcon(variant));
 }
 
-function createTray() {
-  tray = new Tray(loadTrayIcon('idle'));
-
-  const contextMenu = Menu.buildFromTemplate([
+function buildTrayMenu() {
+  if (!tray) return;
+  const items = [
     { label: t('refresh'), click: () => refreshQuota(true) },
     { type: 'separator' },
-    { label: t('history'), click: () => openHistory() },
-    { label: t('detail'), click: () => openDetail() },
+    { label: t('history'), click: () => openHistoryWindow() },
+    { label: t('historyFile'), click: () => openHistoryFile() },
+  ];
+  // 消耗明细属于可选实验功能：仅在配置了 NewAPI 凭证时显示入口
+  if (newapiConfig().hasCreds) {
+    items.push({ label: t('detail'), click: () => openDetail() });
+  }
+  items.push(
     { type: 'separator' },
     { label: t('settings'), click: () => openSettings() },
     {
@@ -282,20 +353,27 @@ function createTray() {
     { type: 'separator' },
     { label: t('about'), click: () => openAbout() },
     { type: 'separator' },
-    { label: t('quit'), click: () => app.quit() },
-  ]);
-  tray.setContextMenu(contextMenu);
+    { label: t('quit'), click: () => app.quit() }
+  );
+  tray.setContextMenu(Menu.buildFromTemplate(items));
+}
+
+function createTray() {
+  tray = new Tray(loadTrayIcon('idle'));
+  buildTrayMenu();
 
   tray.on('mouse-enter', (_e, position) => {
+    if (position) lastTrayBounds = position;
     clearTimeout(hideTimer);
-    showPopup(position);
+    showPopup(position || lastTrayBounds);
   });
   tray.on('mouse-leave', () => {
     hideTimer = setTimeout(() => hidePopup(), 200);
   });
   tray.on('click', (_e, bounds) => {
+    if (bounds) lastTrayBounds = bounds;
     if (isPopupVisible) hidePopup();
-    else showPopup(bounds);
+    else showPopup(bounds || lastTrayBounds);
   });
 }
 
@@ -328,6 +406,7 @@ function createPopupWindow() {
 
 function showPopup(position) {
   if (!popupWindow || !tray) return;
+  if (!position) position = lastTrayBounds || { x: 0, y: 0 };
   const [width, height] = popupWindow.getSize();
   const display = screen.getDisplayNearestPoint(position);
   let x = Math.round(position.x - width / 2);
@@ -339,7 +418,8 @@ function showPopup(position) {
   popupWindow.showInactive();
   popupWindow.setAlwaysOnTop(true, 'floating');
   isPopupVisible = true;
-  if (currentQuota) popupWindow.webContents.send('quota-update', currentQuota, getLang());
+  if (lastError) popupWindow.webContents.send('quota-error', lastError, getLang());
+  else if (currentQuota) popupWindow.webContents.send('quota-update', currentQuota, getLang());
   maybeRefreshOnPopupShow();
 }
 function hidePopup() {
@@ -353,7 +433,7 @@ function openSettings() {
   if (settingsWindow) { settingsWindow.focus(); return; }
   settingsWindow = new BrowserWindow({
     width: 520,
-    height: 640,
+    height: 760,
     resizable: true,
     minimizable: false,
     maximizable: false,
@@ -391,6 +471,46 @@ function openAbout() {
   });
 }
 
+// ─── 额度历史窗口（本地快照趋势图，不依赖 NewAPI）──────────────
+let historyWindow = null;
+let historyCache = null;
+const HISTORY_RANGES = new Set(['24h', '7d', '30d', 'all']);
+
+function openHistoryWindow() {
+  if (historyWindow && !historyWindow.isDestroyed()) {
+    historyWindow.show();
+    historyWindow.focus();
+    return;
+  }
+  historyWindow = new BrowserWindow({
+    width: 1000,
+    height: 760,
+    minWidth: 760,
+    minHeight: 560,
+    resizable: true,
+    minimizable: true,
+    maximizable: true,
+    backgroundColor: '#f7f4f2',
+    webPreferences: { preload: path.join(__dirname, 'preload.js'), contextIsolation: true },
+    icon: nativeImage.createFromPath(path.join(__dirname, 'assets', 'ollama-icon.png')),
+  });
+  historyWindow.loadFile(path.join(__dirname, 'renderer', 'history.html'));
+  historyWindow.once('ready-to-show', () => {
+    if (historyWindow && !historyWindow.isDestroyed()) historyWindow.show();
+  });
+  historyWindow.on('closed', () => { historyWindow = null; });
+}
+
+function loadHistoryView(range) {
+  const dir = app.getPath('userData');
+  const sig = historyLib.historyFilesSignature(dir);
+  if (!historyCache || historyCache.sig !== sig) {
+    historyCache = { sig, records: historyLib.loadHistoryRecords(dir) };
+  }
+  const r = HISTORY_RANGES.has(range) ? range : '7d';
+  return historyLib.buildHistoryView(historyCache.records, r, Date.now());
+}
+
 // ─── 消耗明细（独立详情窗口 + 历史落盘）─────────────────────
 const DETAIL_HISTORY_FILE = () => path.join(app.getPath('userData'), 'cost-detail-history.jsonl');
 let detailWindow = null;
@@ -403,8 +523,8 @@ function appendDetailHistory(cost, logs, usageSnapshot) {
       iso: new Date().toISOString(),
       summary: cost.total,
       usage: {
-        fiveHour: usageSnapshot.five_hour.used_pct,
-        weekly: usageSnapshot.weekly.used_pct,
+        fiveHour: usageSnapshot?.five_hour?.used_pct ?? null,
+        weekly: usageSnapshot?.weekly?.used_pct ?? null,
       },
       models: cost.models.map((m) => ({
         model: m.model, calls: m.calls, tokens: m.tokens, weight: m.weight,
@@ -433,19 +553,24 @@ async function collectCostDetail() {
   return { cost, logs, agg };
 }
 
+let detailRefreshing = null;
 async function refreshDetail(force) {
-  try {
-    const d = await collectCostDetail();
-    if (!d) return { ok: false, code: 'NO_CONFIG' };
-    appendDetailHistory(d.cost, d.logs, currentQuota);
-    if (detailWindow && !detailWindow.isDestroyed()) {
-      detailWindow.webContents.send('detail-update', d.cost, d.logs);
+  if (detailRefreshing) return detailRefreshing;
+  detailRefreshing = (async () => {
+    try {
+      const d = await collectCostDetail();
+      if (!d) return { ok: false, code: 'NO_CONFIG' };
+      appendDetailHistory(d.cost, d.logs, currentQuota);
+      if (detailWindow && !detailWindow.isDestroyed()) {
+        detailWindow.webContents.send('detail-update', d.cost, d.logs);
+      }
+      return { ok: true, cost: d.cost };
+    } catch (e) {
+      log(`detail refresh failed: ${e && e.message || e}`);
+      return { ok: false, code: (e && e.message) || 'FAILED' };
     }
-    return { ok: true, cost: d.cost };
-  } catch (e) {
-    log(`detail refresh failed: ${e && e.message || e}`);
-    return { ok: false, code: (e && e.message) || 'FAILED' };
-  }
+  })().finally(() => { detailRefreshing = null; });
+  return detailRefreshing;
 }
 
 function openDetail() {
@@ -462,73 +587,126 @@ function openDetail() {
   detailWindow.loadFile(path.join(__dirname, 'renderer', 'detail.html'));
   detailWindow.once('ready-to-show', () => {
     detailWindow.show();
-    void refreshDetail(true);
+    // 初始数据由 detail.js 的 detailRefresh() 拉取，避免这里再触发一次重复请求
   });
   detailWindow.on('closed', () => { detailWindow = null; });
 }
 
 // ─── 刷新配额 ──────────────────────────────────────────
-async function refreshQuota(force) {
-  if (isRefreshing) return; // 并发守卫：避免定时器 + 手动刷新同时抓取
+function refreshQuota(force) {
+  if (refreshPromise) return refreshPromise; // 并发调用共享同一次刷新结果
   // 失败退避中：非强制(手动)刷新则跳过，防止断网/限流时狂刷
-  if (!force && Date.now() < nextRetryAt) return;
+  if (!force && Date.now() < nextRetryAt) {
+    return Promise.resolve({ ok: false, quota: currentQuota, error: lastError || 'BACKOFF' });
+  }
 
-  isRefreshing = true;
-  if (popupWindow && isPopupVisible) {
-    popupWindow.webContents.send('quota-refreshing', getLang());
-  }
-  try {
-    currentQuota = await fetchQuota();
-    lastFetchedAt = Date.now();
-    failCount = 0;
-    nextRetryAt = 0;
-    applyFixedResetAnchor(currentQuota);
-    // 记录 usage 快照（供成本 Δ 计算）；带 ts
-    store.set('lastQuotaSnapshot', {
-      five_hour: currentQuota.five_hour,
-      weekly: currentQuota.weekly,
-      ts: Date.now(),
-    });
-    updateTrayIcon(currentQuota);
-    appendHistory(currentQuota);
+  refreshPromise = (async () => {
     if (popupWindow && isPopupVisible) {
-      popupWindow.webContents.send('quota-update', currentQuota, getLang());
+      popupWindow.webContents.send('quota-refreshing', getLang());
     }
-  } catch (e) {
-    console.error('刷新配额失败:', e);
-    const code = e.message;
-    // 指数退避：30s 起，每次 ×2，封顶 10 分钟
-    failCount += 1;
-    const delay = Math.min(30_000 * Math.pow(2, failCount - 1), 600_000);
-    nextRetryAt = Date.now() + delay;
-    log(`refresh failed code=${code} retryIn=${(delay / 1000).toFixed(0)}s err=${String(e && e.message || e)}`);
-    updateTrayIcon(null, code);
-    if (popupWindow && isPopupVisible) {
-      popupWindow.webContents.send('quota-error', code, getLang());
+    try {
+      currentQuota = await fetchQuota();
+      lastFetchedAt = Date.now();
+      failCount = 0;
+      nextRetryAt = 0;
+      lastError = null;
+      applyFixedResetAnchor(currentQuota);
+      // 记录 usage 快照（供成本 Δ 计算）；带 ts
+      store.set('lastQuotaSnapshot', {
+        five_hour: currentQuota.five_hour,
+        weekly: currentQuota.weekly,
+        ts: Date.now(),
+      });
+      updateTrayIcon(currentQuota);
+      appendHistory(currentQuota);
+      maybeNotifyQuota(currentQuota);
+      if (popupWindow && isPopupVisible) {
+        popupWindow.webContents.send('quota-update', currentQuota, getLang());
+      }
+      return { ok: true, quota: currentQuota, error: null };
+    } catch (e) {
+      console.error('刷新配额失败:', e);
+      const code = (e && e.message) || 'FAILED';
+      lastError = code;
+      // 指数退避：30s 起，每次 ×2，封顶 10 分钟
+      failCount += 1;
+      const delay = Math.min(30_000 * Math.pow(2, failCount - 1), 600_000);
+      nextRetryAt = Date.now() + delay;
+      log(`refresh failed code=${code} retryIn=${(delay / 1000).toFixed(0)}s err=${String(e && e.message || e)}`);
+      updateTrayIcon(null, code);
+      if (popupWindow && isPopupVisible) {
+        popupWindow.webContents.send('quota-error', code, getLang());
+      }
+      return { ok: false, quota: currentQuota, error: code };
     }
-  } finally {
-    isRefreshing = false;
+  })().finally(() => { refreshPromise = null; });
+  return refreshPromise;
+}
+
+function scheduleRefreshTimer() {
+  if (refreshTimer) clearInterval(refreshTimer);
+  const interval = Math.max(10, store.get('refreshInterval') || 60) * 1000;
+  refreshTimer = setInterval(() => { void refreshQuota(); }, interval);
+}
+
+// 强制刷新：若已有刷新在途，等它结束后再按最新配置/Key 重新抓一次
+async function forceRefresh() {
+  if (refreshPromise) {
+    try { await refreshPromise; } catch {}
   }
+  return refreshQuota(true);
 }
 
 // ─── IPC ───────────────────────────────────────────────
-ipcMain.handle('quota:refresh', async () => {
-  await refreshQuota(true); // 用户主动刷新：强制，跳过退避
-  return currentQuota;
+ipcMain.handle('quota:state', async () => {
+  if (refreshPromise) {
+    try { await refreshPromise; } catch {}
+  }
+  return { ok: !lastError && !!currentQuota, quota: currentQuota, error: lastError };
 });
+ipcMain.handle('quota:refresh', async () => await forceRefresh()); // 用户主动刷新：强制，跳过退避
 ipcMain.handle('settings:saveKey', async (_e, key) => {
-  setSecureKey(String(key || '').trim());
-  await refreshQuota(true);
-  return { ok: true };
+  const trimmed = String(key || '').trim();
+  if (!validateApiKey(trimmed).ok) return { ok: false, error: 'KEY_FORMAT' };
+  setSecureKey(trimmed);
+  return await forceRefresh();
 });
 ipcMain.handle('settings:clearKey', async () => {
   setSecureKey('');
   currentQuota = null;
-  return { ok: true };
+  lastFetchedAt = 0;
+  lastError = 'NO_KEY';
+  failCount = 0;
+  nextRetryAt = 0;
+  store.set('lastQuotaSnapshot', {});
+  updateTrayIcon(null, 'NO_KEY');
+  if (popupWindow && isPopupVisible) {
+    popupWindow.webContents.send('quota-error', 'NO_KEY', getLang());
+  }
+  return { ok: true, hasKey: !!getApiKey() };
 });
 ipcMain.handle('settings:hasKey', async () => ({ hasKey: !!getApiKey() }));
+ipcMain.handle('settings:getPrefs', async () => ({
+  refreshInterval: store.get('refreshInterval') || 60,
+  popupRefreshStaleSec: store.get('popupRefreshStaleSec') || 30,
+}));
+ipcMain.handle('settings:savePrefs', async (_e, prefs) => {
+  const refreshInterval = Math.max(10, Math.round(Number(prefs && prefs.refreshInterval) || 60));
+  const popupRefreshStaleSec = Math.max(5, Math.round(Number(prefs && prefs.popupRefreshStaleSec) || 30));
+  store.set('refreshInterval', refreshInterval);
+  store.set('popupRefreshStaleSec', popupRefreshStaleSec);
+  scheduleRefreshTimer();
+  return { ok: true, refreshInterval, popupRefreshStaleSec };
+});
 ipcMain.handle('settings:setLang', async (_e, lang) => {
   store.set('lang', lang === 'zh' ? 'zh' : 'en');
+  buildTrayMenu();
+  if (popupWindow && !popupWindow.isDestroyed()) {
+    popupWindow.webContents.send('quota-lang', getLang());
+  }
+  if (historyWindow && !historyWindow.isDestroyed()) {
+    historyWindow.webContents.send('quota-lang', getLang());
+  }
   return { ok: true, lang: getLang() };
 });
 ipcMain.handle('settings:openKeysPage', async () => {
@@ -542,15 +720,19 @@ ipcMain.handle('newapi:saveConfig', async (_e, { baseUrl, username, password }) 
   store.set('newapiBaseUrl', String(baseUrl || '').trim());
   store.set('newapiUsername', String(username || '').trim());
   setNewapiPassword(String(password || ''));
+  buildTrayMenu();
   return { ok: true, config: newapiConfig() };
 });
 ipcMain.handle('newapi:clearConfig', async () => {
   store.set('newapiBaseUrl', '');
   store.set('newapiUsername', '');
   store.set('newapiPassword', '');
+  buildTrayMenu();
   return { ok: true, config: newapiConfig() };
 });
 ipcMain.handle('newapi:config', async () => ({ config: newapiConfig() }));
+ipcMain.handle('history:open', async () => { openHistoryWindow(); return { ok: true }; });
+ipcMain.handle('history:load', async (_e, range) => loadHistoryView(range));
 ipcMain.handle('detail:refresh', async () => refreshDetail(true));
 ipcMain.handle('detail:open', async () => { openDetail(); return { ok: true }; });
 ipcMain.handle('detail:openHistory', async () => {
@@ -567,14 +749,14 @@ if (!gotLock) {
   app.quit();
 } else {
   app.on('second-instance', () => {
-    if (popupWindow && !popupWindow.isDestroyed()) popupWindow.show();
+    if (popupWindow && !popupWindow.isDestroyed()) showPopup(lastTrayBounds);
   });
   app.whenReady().then(() => {
+    if (process.platform === 'win32') app.setAppUserModelId('com.anaconda110.ollama-tray');
     createTray();
     createPopupWindow();
     refreshQuota();
-    const interval = Math.max(10, store.get('refreshInterval') || 60) * 1000;
-    refreshTimer = setInterval(refreshQuota, interval);
+    scheduleRefreshTimer();
     // 消耗明细后台定时抓取（若配置了 NewAPI）：独立慢速周期（5 分钟）
     setInterval(() => {
       const cfg = newapiConfig();

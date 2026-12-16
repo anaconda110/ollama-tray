@@ -2,6 +2,7 @@ const $ = (id) => document.getElementById(id);
 
 let tickInterval = null;
 let quotaData = null;
+let lastErrorCode = null;
 let currentLang = 'zh';
 
 const I18N = {
@@ -123,6 +124,7 @@ function animateNumber(el, target) {
 // ─── 渲染数据 ──────────────────────────────────────────
 function render(d, lang) {
   quotaData = d;
+  lastErrorCode = null;
   if (lang) setLang(lang);
 
   // credit 计划（USD 余额制）：无 5h/周窗口，改展示「本期已用 + USD 余额」
@@ -161,6 +163,7 @@ function render(d, lang) {
     $('pct5h').textContent = d.five_hour.used_pct + '%';
     $('fill5h').style.width = d.five_hour.used_pct + '%';
     $('reset5hSuffix').textContent = I18N[currentLang].resetSuffix;
+    $('resetWeekSuffix').textContent = I18N[currentLang].resetSuffix;
 
     $('labelWeekly').textContent = I18N[currentLang].labelWeekly;
     $('pctWeek').textContent = d.weekly.used_pct + '%';
@@ -188,6 +191,7 @@ function fmtResetDate(iso) {
 
 // ─── 渲染错误 ──────────────────────────────────────────
 function renderError(code, lang) {
+  lastErrorCode = code;
   if (lang) setLang(lang);
   setStatus(0, 'error', code);
   $('planLabel').textContent = '';
@@ -197,6 +201,7 @@ function renderError(code, lang) {
   $('label5h').textContent = I18N[currentLang].label5h;
   $('labelWeekly').textContent = I18N[currentLang].labelWeekly;
   $('reset5hSuffix').textContent = I18N[currentLang].resetSuffix;
+  $('resetWeekSuffix').textContent = I18N[currentLang].resetSuffix;
   $('resetWeek').parentElement.style.visibility = '';
   if (code === 'NO_KEY') $('updatedText').textContent = I18N[currentLang].needKey;
   else if (code === 'KEY_INVALID') $('updatedText').textContent = I18N[currentLang].statusExpired;
@@ -226,15 +231,34 @@ window.api.onQuotaRefreshing((lang) => {
   if (lang) setLang(lang);
   $('updatedText').textContent = I18N[currentLang].refreshing;
 });
+if (window.api.onLangChange) {
+  window.api.onLangChange((lang) => {
+    if (quotaData && !lastErrorCode) render(quotaData, lang);
+    else if (lastErrorCode) renderError(lastErrorCode, lang);
+    else setLang(lang);
+  });
+}
+
+// IPC 刷新结果兼容：新主进程返回 {ok, quota, error}，旧格式/测试脚本可能直接返回 quota
+function unwrapRefresh(res) {
+  if (res && typeof res === 'object' && Object.prototype.hasOwnProperty.call(res, 'ok')) return res;
+  return res
+    ? { ok: true, quota: res, error: null }
+    : { ok: false, quota: null, error: 'NO_KEY' };
+}
 
 // ─── 初始加载 ──────────────────────────────────────────
 (async () => {
   try {
     const lang = await window.api.getLang();
     setLang(lang);
-    const data = await window.api.refresh();
-    if (data) render(data, lang);
-    else renderError('NO_KEY'); // 无 key 时明确提示，避免空白弹窗
+    // 初始只读取主进程已有状态（主进程启动时已经抓过一次），避免重复请求
+    const res = unwrapRefresh(
+      window.api.getState ? await window.api.getState() : await window.api.refresh()
+    );
+    if (res.error) renderError(res.error, lang);
+    else if (res.quota) render(res.quota, lang);
+    else renderError('NO_KEY', lang);
   } catch (e) {
     renderError('FAILED'); // 网络/其它错误，显示"获取失败"
   }

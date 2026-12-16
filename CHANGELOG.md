@@ -2,11 +2,27 @@
 
 本项目遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/) 与 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
-## [Unreleased]
+## [1.2.0] - 2026-12-16
 
-### 计划中
-- 配额告警通知（weekly >=70%/90% 时 Windows 通知）
-- 每周 Top 模型展示
+### 新增
+- **额度历史图表窗口**：托盘菜单「额度历史」打开本地趋势图，直接读取 `quota-history*.jsonl`（含归档），绘制 5h 会话与每周额度曲线；支持 24h / 7d / 30d / 全部切换、重置点标记、当前窗口已用/峰值卡片、悬停查看采样值；原「打开历史数据」保留为「打开历史原始文件」。
+  - 曲线使用单调三次插值（PCHIP）平滑；按额度窗口分段绘制，窗口内只增不减，窗口末点水平延伸到下一窗口起点后垂直落到新值（通常 0%），避免在重置点前画成斜向下降。
+  - 图表改为上下双分区（5h 会话 / 每周各自 0–100% 坐标），增加面积填充、5h 窗口交替底色、重置虚线、末端数值标签与悬停双点提示；统计卡片改为当前 5h/每周已用（含窗口起点）、所选区间峰值与窗口数。
+- **额度告警通知**：周额度达到 70% / 90% 时发送系统通知；按周窗口 `reset_at` 去重，每个窗口每个阈值只提醒一次（首次启动已高于阈值时只提醒最高档）。
+- **刷新设置**：设置页可调整自动刷新间隔（≥10s）与弹窗过期自动刷新阈值（≥5s），保存后立即生效。
+- **历史数据维护**：`quota-history.jsonl` 超过 20MB 自动归档为 `quota-history-<时间>.jsonl`；`scripts/analyze-history.js` 自动合并读取归档文件，并按实际重置切分 5h/周窗口（不再使用固定 epoch 网格）。
+
+### 修复
+- 历史重置判定：额度恢复时用量会直接归零，`1%→0%` 等小幅归零原先会被最小降幅阈值漏掉；现改为归零必定识别为窗口重置，并同步用于当前窗口峰值统计、图表重置点标记和 `analyze-history.js`。
+- 刷新 IPC 竞态：并发 / 启动期刷新共享同一次结果并返回 `{ok, quota, error}`，弹窗不再误报"未设置 API Key"，失败原因可正确透传。
+- 设置页保存 API Key 后反馈真实校验 / 刷新结果；清除 Key 后同步重置托盘图标、弹窗与采样快照状态，并提示仍存在的 Maka / 环境变量 Key。
+- 修复英文界面每周行仍显示"后重置"（`resetWeekSuffix` 缺少 i18n）；切换语言后托盘菜单与弹窗即时更新。
+- 消耗明细（实验）：打开时重复请求、刷新无并发守卫、`currentQuota` 为空时历史落盘抛错、空模型列表仍显示"已更新"等问题修复。
+
+### 变更
+- 项目定位收敛为**额度记录器优先**：NewAPI 消耗明细（成本）降级为可选实验功能，仅在配置 NewAPI 凭证后于托盘菜单显示入口；Usage Level / 成本估算不再作为核心能力。
+- 从计划中移除「每周 Top 模型展示」（无可靠数据源时不做虚假成本归因）。
+- 文档更新：README 明确核心范围与实验功能边界，SECURITY 补充凭证降级与可选 NewAPI 网络访问说明，配额规律文档以 `resets_at` 为准。
 
 ## [1.1.1] - 2026-10-07
 
@@ -58,7 +74,8 @@
 ### 安全
 - API Key 仅本机 safeStorage 加密存储，不落盘明文、不上传。
 
-[Unreleased]: https://github.com/anaconda110/ollama-tray/compare/v1.1.1...HEAD
+[Unreleased]: https://github.com/anaconda110/ollama-tray/compare/v1.2.0...HEAD
+[1.2.0]: https://github.com/anaconda110/ollama-tray/releases/tag/v1.2.0
 [1.1.1]: https://github.com/anaconda110/ollama-tray/releases/tag/v1.1.1
 [1.1.0]: https://github.com/anaconda110/ollama-tray/releases/tag/v1.1.0
 [1.0.0]: https://github.com/anaconda110/ollama-tray/releases/tag/v1.0.0

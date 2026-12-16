@@ -153,8 +153,8 @@ function render(cost) {
   renderSummary(cost.total);
   renderTable(currentModels);
   renderChart(currentModels);
-  const hasNewapi = cost.total.calls >= 0;
-  setStatus(hasNewapi ? '已更新' : '无数据', hasNewapi ? '' : 'warn');
+  const hasData = cost.models.length > 0;
+  setStatus(hasData ? '已更新' : '无数据', hasData ? '' : 'warn');
 }
 
 function renderError(code) {
