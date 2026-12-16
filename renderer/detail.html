@@ -10,8 +10,8 @@
     <div class="brand">
       <img class="logo" src="../assets/ollama-square.png" alt="">
       <div class="titles">
-        <h1>消耗明细 · 成本</h1>
-        <p class="subtitle">按实际 token 消耗与 5h/周额度变化分摊</p>
+        <h1>消耗明细 · 成本（实验性）</h1>
+        <p class="subtitle">可选实验功能：按实际 token 消耗与 5h/周额度变化估算</p>
       </div>
     </div>
     <div class="actions">
@@ -57,7 +57,7 @@
   </section>
 
   <footer class="foot">
-    <span id="footNote">成本口径：实际 token × Ollama Usage Level 权重；5h/周分摊 = 额度 Δ × 该模型 token 占比。NewAPI 价格不作参考。</span>
+    <span id="footNote">实验性估算：实际 token × Ollama Usage Level 权重；5h/周分摊 = 当前额度 × 该模型 token 占比。legacy 套餐额度是窗口百分比口径，估算结果不等于官方账单，仅供参考。</span>
   </footer>
 
   <script src="detail.js"></script>

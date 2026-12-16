@@ -9,13 +9,23 @@ const I18N = {
     save: '保存并刷新',
     clear: '清除',
     saved: '已保存，正在刷新…',
-    cleared: '已清除 Key',
+    saveOk: '已保存并刷新成功',
+    saveInvalid: 'Key 无效或已过期，请检查后重试',
+    saveFailed: '已保存，但刷新失败（网络或接口异常）',
+    cleared: '已清除本地 Key',
+    clearedVault: '已清除本地 Key；仍检测到 Maka/环境变量 Key',
     needKey: '请先粘贴 API Key',
-    newapiTitle: 'NewAPI 消耗明细（可选）',
+    prefsTitle: '刷新设置',
+    refreshInterval: '自动刷新间隔（秒，最小 10）',
+    popupStale: '弹窗打开时超过多久自动刷新（秒，最小 5）',
+    prefsSave: '保存刷新设置',
+    prefsSaved: '刷新设置已保存',
+    prefsInvalid: '请输入有效数字（刷新间隔 ≥10，弹窗过期 ≥5）',
+    newapiTitle: 'NewAPI 消耗明细（可选 · 实验性）',
     newapiUrl: 'NewAPI 地址',
     newapiUser: '管理员账号',
     newapiPass: '管理员密码',
-    newapiHint: '用于从 NewAPI 日志拉取按模型的实际 token/调用次数明细，进而按 Ollama Usage Level 权重估算额度成本。凭证仅存本机加密存储。NewAPI 价格不作参考。',
+    newapiHint: '可选实验功能：从 NewAPI 日志拉取按模型的 token/调用次数明细，仅作参考（legacy 套餐额度是窗口百分比口径，估算结果不等于官方账单）。凭证仅存本机加密存储。',
     newapiSave: '保存 NewAPI 配置',
     newapiClear: '清除',
     newapiSaved: 'NewAPI 配置已保存',
@@ -31,13 +41,23 @@ const I18N = {
     save: 'Save & Refresh',
     clear: 'Clear',
     saved: 'Saved, refreshing…',
-    cleared: 'Key cleared',
+    saveOk: 'Saved and refreshed',
+    saveInvalid: 'Key invalid or expired — please check and retry',
+    saveFailed: 'Saved, but refresh failed (network or API error)',
+    cleared: 'Local key cleared',
+    clearedVault: 'Local key cleared; a Maka/env key is still in use',
     needKey: 'Please paste an API key first',
-    newapiTitle: 'NewAPI Cost Detail (optional)',
+    prefsTitle: 'Refresh settings',
+    refreshInterval: 'Auto-refresh interval (sec, min 10)',
+    popupStale: 'Refresh on popup if older than (sec, min 5)',
+    prefsSave: 'Save refresh settings',
+    prefsSaved: 'Refresh settings saved',
+    prefsInvalid: 'Enter valid numbers (interval >= 10, stale >= 5)',
+    newapiTitle: 'NewAPI Cost Detail (optional · experimental)',
     newapiUrl: 'NewAPI base URL',
     newapiUser: 'Admin username',
     newapiPass: 'Admin password',
-    newapiHint: 'Pulls per-model token/call counts from NewAPI logs, then estimates cost via Ollama Usage Level weights. Credentials stored locally (encrypted). NewAPI pricing is not used.',
+    newapiHint: 'Optional experimental feature: pulls per-model token/call stats from NewAPI logs for reference only (legacy quotas are window percentages; estimates are not an official bill). Credentials stored locally (encrypted).',
     newapiSave: 'Save NewAPI config',
     newapiClear: 'Clear',
     newapiSaved: 'NewAPI config saved',
@@ -91,12 +111,35 @@ document.getElementById('saveBtn').addEventListener('click', async () => {
   if (!key) { showStatus(I18N[currentLang].needKey, 'error'); return; }
   showStatus(I18N[currentLang].saved, 'ok');
   const result = await window.api.saveKey(key);
-  showStatus(result.ok ? 'OK' : 'Failed', result.ok ? 'ok' : 'error');
+  if (result && result.ok) showStatus(I18N[currentLang].saveOk, 'ok');
+  else if (result && (result.error === 'KEY_INVALID' || result.error === 'KEY_FORMAT')) {
+    showStatus(I18N[currentLang].saveInvalid, 'error');
+  } else showStatus(I18N[currentLang].saveFailed, 'error');
 });
 document.getElementById('clearBtn').addEventListener('click', async () => {
   document.getElementById('keyInput').value = '';
-  await window.api.clearKey();
-  showStatus(I18N[currentLang].cleared, 'ok');
+  const r = await window.api.clearKey();
+  showStatus(r && r.hasKey ? I18N[currentLang].clearedVault : I18N[currentLang].cleared, 'ok');
+});
+
+// ─── 刷新设置 ───
+async function loadPrefs() {
+  if (!window.api.getPrefs) return;
+  try {
+    const p = await window.api.getPrefs();
+    document.getElementById('refreshIntervalInput').value = p.refreshInterval || 60;
+    document.getElementById('popupStaleInput').value = p.popupRefreshStaleSec || 30;
+  } catch {}
+}
+document.getElementById('prefsSaveBtn').addEventListener('click', async () => {
+  const refreshInterval = Number(document.getElementById('refreshIntervalInput').value);
+  const popupRefreshStaleSec = Number(document.getElementById('popupStaleInput').value);
+  if (!Number.isFinite(refreshInterval) || refreshInterval < 10 || !Number.isFinite(popupRefreshStaleSec) || popupRefreshStaleSec < 5) {
+    showStatus(I18N[currentLang].prefsInvalid, 'error');
+    return;
+  }
+  const r = await window.api.savePrefs({ refreshInterval, popupRefreshStaleSec });
+  showStatus(r && r.ok ? I18N[currentLang].prefsSaved : 'Failed', r && r.ok ? 'ok' : 'error');
 });
 document.getElementById('langZh').addEventListener('click', async () => { await window.api.setLang('zh'); setLang('zh'); });
 document.getElementById('langEn').addEventListener('click', async () => { await window.api.setLang('en'); setLang('en'); });
@@ -126,4 +169,5 @@ document.getElementById('newapiClearBtn').addEventListener('click', async () => 
 });
 
 init();
+loadPrefs();
 loadNewapiConfig();

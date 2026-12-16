@@ -35,7 +35,7 @@
     "build:mac": "electron-builder --mac --publish never",
     "build:linux": "electron-builder --linux --publish never",
     "postinstall": "electron-builder install-app-deps",
-    "test": "node test/quota.test.js",
+    "test": "node test/quota.test.js && node test/history.test.js",
     "shot": "electron scripts/popup-shot.js"
   },
   "keywords": [
