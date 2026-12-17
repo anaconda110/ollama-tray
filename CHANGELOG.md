@@ -2,7 +2,7 @@
 
 本项目遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/) 与 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
-## [Unreleased]
+## [1.2.1] - 2026-12-17
 
 ### 修复
 - **额度历史图表窗口结束归零**：每个 5h 会话 / 每周窗口结束时曲线落到 0（在窗口真实结束时刻 `reset_at` 归零，而非等到下一次采样或落到新窗口的非零值）；关机/休眠跨过多个窗口时逐个边界补 0。新采样记录写入 `session_reset_at` / `weekly_reset_at`，旧记录按实测 5h 网格 / 周一 00:00 UTC 回退。摘要卡片窗口起点同步改为真实窗口起点。
@@ -79,7 +79,8 @@
 ### 安全
 - API Key 仅本机 safeStorage 加密存储，不落盘明文、不上传。
 
-[Unreleased]: https://github.com/anaconda110/ollama-tray/compare/v1.2.0...HEAD
+[Unreleased]: https://github.com/anaconda110/ollama-tray/compare/v1.2.1...HEAD
+[1.2.1]: https://github.com/anaconda110/ollama-tray/releases/tag/v1.2.1
 [1.2.0]: https://github.com/anaconda110/ollama-tray/releases/tag/v1.2.0
 [1.1.1]: https://github.com/anaconda110/ollama-tray/releases/tag/v1.1.1
 [1.1.0]: https://github.com/anaconda110/ollama-tray/releases/tag/v1.1.0
