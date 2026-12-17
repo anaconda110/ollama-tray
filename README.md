@@ -47,14 +47,21 @@ npm run build:win    # 打包 Windows（默认不发布）
 产物名带空格（`Ollama Tray Setup 1.2.1.exe`），而 `latest.yml` 引用的是连字符名
 （`Ollama-Tray-Setup-1.2.1.exe`）。应用当前未内置自动更新器，`latest.yml` 由 electron-builder 生成留作发布/更新工具使用。手动上传 Release 资产时，
 **必须把文件名里的空格换成连字符**，否则 `latest.yml` 会指向一个不存在的文件。
-`gh release create` 会自动做这个替换，用它上传最省事：
+注意 `gh release create/upload` 不会把空格替换成连字符（GitHub 会把空格变成 `.`），
+需先把产物复制或重命名为连字符文件名再上传：
 
 ```bash
 npm run build:win
+
+# 复制为 latest.yml 引用的连字符文件名
+cp "dist/Ollama Tray Setup 1.2.1.exe" "dist/Ollama-Tray-Setup-1.2.1.exe"
+cp "dist/Ollama Tray 1.2.1.exe" "dist/Ollama-Tray-1.2.1.exe"
+cp "dist/Ollama Tray Setup 1.2.1.exe.blockmap" "dist/Ollama-Tray-Setup-1.2.1.exe.blockmap"
+
 gh release create v1.2.1 \
-  "dist/Ollama Tray Setup 1.2.1.exe" \
-  "dist/Ollama Tray 1.2.1.exe" \
-  "dist/Ollama Tray Setup 1.2.1.exe.blockmap" \
+  "dist/Ollama-Tray-Setup-1.2.1.exe" \
+  "dist/Ollama-Tray-1.2.1.exe" \
+  "dist/Ollama-Tray-Setup-1.2.1.exe.blockmap" \
   "dist/latest.yml"
 ```
 
