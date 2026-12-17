@@ -11,7 +11,12 @@ const {
   detectResets,
   currentWindowStats,
   downsample,
+  buildWindowSeries,
+  downsampleSeries,
+  sessionWindowEnd,
+  weeklyWindowEnd,
   buildHistoryView,
+  nextMondayUtcReset,
   FIVE_H,
   WEEK,
 } = require('../lib/history');
@@ -24,7 +29,7 @@ try {
   fs.writeFileSync(
     current,
     [
-      JSON.stringify({ ts: 1000, session_usage: 10, weekly_usage: 20, requests24h: 100 }),
+      JSON.stringify({ ts: 1000, session_usage: 10, weekly_usage: 20, requests24h: 100, session_reset_at: '2026-12-01T05:00:00Z', weekly_reset_at: '2026-12-07T00:00:00Z' }),
       JSON.stringify({ ts: 2000, session_usage: 20, weekly_usage: 30, requests24h: 110 }),
       JSON.stringify({ ts: 3000, session_usage: 60, weekly_usage: 50, requests24h: 120 }),
       JSON.stringify({ ts: 4000, session_usage: 0, weekly_usage: 50, requests24h: 130 }),
@@ -55,6 +60,9 @@ try {
   assert.strictEqual(records.length, 5, '重复 ts 去重后 5 条');
   assert.deepStrictEqual(records.map((r) => r.ts), [1000, 2000, 3000, 4000, 5000]);
   assert.strictEqual(records[3].s, 0, '重复 ts 保留首次出现的记录');
+  assert.strictEqual(records[0].sr, Date.parse('2026-12-01T05:00:00Z'), '解析 session_reset_at');
+  assert.strictEqual(records[0].wr, Date.parse('2026-12-07T00:00:00Z'), '解析 weekly_reset_at');
+  assert.strictEqual(records[1].sr, null, '缺失 reset_at 为 null');
 
   // 重置点检测：用量骤降
   assert.deepStrictEqual(detectResets(records, 's', FIVE_H), [4000]);
@@ -147,6 +155,111 @@ try {
   assert.ok(sampled.some((r) => r.s === 100), '保留 session 峰值');
   assert.ok(sampled.some((r) => r.w === 100), '保留 weekly 峰值');
   assert.ok(sampled.every((r, i) => i === 0 || r.ts >= sampled[i - 1].ts), '保持时间顺序');
+
+  // ─── 窗口结束归零（series 补 0 值点）────────────────────
+  // epoch 5h 网格边界（与实测 resets_at 对齐）
+  const G0 = Math.floor(Date.UTC(2026, 11, 15, 0, 0, 0) / FIVE_H) * FIVE_H;
+  const win1End = G0 + FIVE_H;
+  const win2End = G0 + 2 * FIVE_H;
+
+  // 跨窗口但新窗口用量更高（仅靠「下降」检测会漏掉）：仍应在窗口结束处归零
+  const recsCross = [
+    { ts: G0 + 3600000, s: 5, w: 10, sr: null, wr: null },
+    { ts: win1End + 60000, s: 20, w: 10, sr: null, wr: null },
+    { ts: win1End + 120000, s: 25, w: 12, sr: null, wr: null },
+  ];
+  const sCross = buildWindowSeries(recsCross, 's', FIVE_H, sessionWindowEnd);
+  assert.deepStrictEqual(
+    sCross.map((p) => [p.t, p.v, !!p.synthetic]),
+    [
+      [G0 + 3600000, 5, false],
+      [win1End, 0, true],
+      [win1End + 60000, 20, false],
+      [win1End + 120000, 25, false],
+    ],
+    '跨窗口（用量未下降）也在窗口结束时刻归零'
+  );
+  const crossView = buildHistoryView(recsCross, 'all', win2End);
+  assert.deepStrictEqual(crossView.resets.session, [win1End], 'reset_at/网格边界识别重置');
+  assert.ok(
+    crossView.series.session.some((p) => p.t === win1End && p.v === 0 && p.synthetic),
+    '视图 series 包含归零点'
+  );
+  assert.strictEqual(crossView.points.length, 3, '原 points 保持真实采样点');
+  assert.strictEqual(crossView.stats.range.sessionWindows, 2);
+  assert.strictEqual(crossView.stats.currentSession.start, win1End, '当前窗口起点取真实窗口起点');
+
+  // 记录带 reset_at 时优先使用（非 5h 网格相位 / 未来后端变化）
+  const phaseReset = G0 + 3600000 + 1800000;
+  const recsPhase = [
+    { ts: G0 + 3600000, s: 10, w: 0, sr: phaseReset, wr: null },
+    { ts: phaseReset + 60000, s: 3, w: 0, sr: phaseReset + FIVE_H, wr: null },
+  ];
+  const sPhase = buildWindowSeries(recsPhase, 's', FIVE_H, sessionWindowEnd);
+  assert.deepStrictEqual(sPhase.map((p) => [p.t, p.v]), [
+    [G0 + 3600000, 10],
+    [phaseReset, 0],
+    [phaseReset + 60000, 3],
+  ], '优先采用记录中的 resets_at 作为归零时刻');
+  const phaseView = buildHistoryView(recsPhase, 'all', phaseReset + FIVE_H);
+  assert.deepStrictEqual(phaseView.resets.session, [phaseReset], 'resets 检测同样使用记录中的 reset_at');
+
+  // 跨过多个窗口（关机/休眠）：每个窗口边界都补 0
+  const recsSkip = [
+    { ts: G0 + 3600000, s: 12, w: 10, sr: null, wr: null },
+    { ts: G0 + 2 * FIVE_H + 600000, s: 30, w: 10, sr: null, wr: null },
+  ];
+  const sSkip = buildWindowSeries(recsSkip, 's', FIVE_H, sessionWindowEnd);
+  assert.deepStrictEqual(
+    sSkip.filter((p) => p.synthetic).map((p) => [p.t, p.v]),
+    [[G0 + FIVE_H, 0], [G0 + 2 * FIVE_H, 0]],
+    '跳过的窗口边界全部归零'
+  );
+
+  // 周窗口：固定周一 00:00 UTC
+  const MON = Date.UTC(2026, 11, 21, 0, 0, 0);
+  assert.strictEqual(nextMondayUtcReset(MON - 3600000), MON, '周日深夜 -> 本周一 00:00');
+  const recsWeek = [
+    { ts: MON - 3600000, s: 0, w: 85, sr: null, wr: null },
+    { ts: MON + 3600000, s: 0, w: 4, sr: null, wr: null },
+  ];
+  const wWeek = buildWindowSeries(recsWeek, 'w', WEEK, weeklyWindowEnd);
+  assert.deepStrictEqual(wWeek.map((p) => [p.t, p.v, !!p.synthetic]), [
+    [MON - 3600000, 85, false],
+    [MON, 0, true],
+    [MON + 3600000, 4, false],
+  ], '周窗口在周一 00:00 UTC 归零');
+  const recsWeekSkip = [
+    { ts: MON - 3600000, s: 0, w: 85, sr: null, wr: null },
+    { ts: MON + WEEK + 3600000, s: 0, w: 4, sr: null, wr: null },
+  ];
+  assert.deepStrictEqual(
+    buildWindowSeries(recsWeekSkip, 'w', WEEK, weeklyWindowEnd).filter((p) => p.synthetic).map((p) => p.t),
+    [MON, MON + WEEK],
+    '跳过的周窗口边界也归零'
+  );
+
+  // credit 计划（月度余额）不套用 5h/周归零模型，保持旧行为
+  const creditRecs = [
+    { ts: G0 + 3600000, s: 10, w: 10, sr: null, wr: null, credit: true },
+    { ts: G0 + 2 * FIVE_H, s: 30, w: 30, sr: null, wr: null, credit: true },
+  ];
+  const creditSeries = buildWindowSeries(creditRecs, 's', FIVE_H, sessionWindowEnd);
+  assert.deepStrictEqual(creditSeries.map((p) => [p.t, p.v]), [
+    [G0 + 3600000, 10],
+    [G0 + 2 * FIVE_H, 30],
+  ], 'credit 记录不补 5h 归零点');
+  const creditView = buildHistoryView(creditRecs, 'all', G0 + 3 * FIVE_H);
+  assert.strictEqual(creditView.stats.currentSession.start, G0 + 2 * FIVE_H, 'credit 当前窗口起点回退该窗口首个采样点');
+
+  // 降采样保留归零边界点与峰值
+  const denseSeries = [];
+  for (let i = 0; i < 10000; i++) denseSeries.push({ t: i * 1000, v: (i % 50) + 1 });
+  denseSeries.push({ t: 10000 * 1000, v: 0, synthetic: true });
+  denseSeries.push({ t: 10001 * 1000, v: 80 });
+  const ds = downsampleSeries(denseSeries, 200);
+  assert.ok(ds.some((p) => p.t === 10000 * 1000 && p.v === 0 && p.synthetic), '降采样保留归零点');
+  assert.ok(ds.some((p) => p.v === 80), '降采样保留峰值');
 
   console.log('✅ history tests passed');
 } finally {

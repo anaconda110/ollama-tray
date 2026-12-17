@@ -111,6 +111,15 @@ function nextMondayUtcReset(nowMs = Date.now()) {
 - 5h 用「旧锚点+5h」保持相位；weekly 用 `nextMondayUtcReset()` 固定周一
 - `scripts/analyze-history.js` 按记录中的用量骤降 / 超过窗口时长的时间间隔切窗，自动合并 `quota-history*.jsonl` 归档文件
 
+### 历史记录与图表归零（2026-12-17）
+
+- `appendHistory` 写入每条记录时一并保存 `session_reset_at` / `weekly_reset_at`（当前窗口结束时间，来自权威 `resets_at` 或本地锚点）。
+- 图表读取时优先用记录内的 reset_at 判断窗口边界；旧记录缺失 reset_at 时回退：
+  - 5h 会话：实测 2026-07 ~ 2026-12 的 254/258 次重置对齐 **epoch 5h 网格**（`resets_at` 为 5h 的整数倍）；
+  - 周额度：固定周一 00:00 UTC。
+- `lib/history.js` 为每个窗口结束点补 0 值点（`synthetic: true`）；两次采样间跨过多个窗口（关机/休眠）时每个窗口边界都补 0，避免窗口结束后曲线仍停留在旧用量或落到新窗口非零值。
+- 历史摘要卡片的「窗口起点」改为真实窗口起点（窗口结束时间 − 窗口时长）；窗口数同时按 reset_at / 网格边界统计。
+
 ## 五、参考
 
 - `lib/quota.js`：`normalizeBalance`（新）/ `normalizeQuota`（旧结构兜底）

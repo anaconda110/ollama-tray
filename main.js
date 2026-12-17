@@ -199,6 +199,9 @@ function appendHistory(quota) {
       iso: new Date().toISOString(),
       session_usage: quota.five_hour.used_pct,
       weekly_usage: quota.weekly.used_pct,
+      // 当前窗口结束时间（权威 resets_at / 本地锚点），供历史图表在窗口结束时归零
+      session_reset_at: quota.five_hour.reset_at || null,
+      weekly_reset_at: quota.weekly.reset_at || null,
       cost: quota.cost ?? null,
       period: quota.periodType ?? null,
       // 数据来源与模式（balance=新 /api/balance；usage=旧结构兜底；credit=USD 余额制）

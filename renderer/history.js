@@ -182,13 +182,13 @@ function setupCanvas(canvas) {
 }
 
 // 按窗口切分：同一窗口内用量只增不减
-function splitSegments(points, key, windowMs) {
+function splitSegments(series, windowMs) {
   const segments = [];
   let cur = [];
-  for (const p of points) {
+  for (const p of series) {
     if (cur.length) {
       const prev = cur[cur.length - 1];
-      if (p[key] < prev[key] || p.t - prev.t > windowMs) {
+      if (p.v < prev.v || p.t - prev.t > windowMs || (p.synthetic && p.t > prev.t)) {
         segments.push(cur);
         cur = [];
       }
@@ -200,14 +200,14 @@ function splitSegments(points, key, windowMs) {
 }
 
 // 单调三次 Hermite 插值（PCHIP）：平滑且不产生过冲
-function appendSmoothSegment(path, seg, key, xOf, yOf) {
+function appendSmoothSegment(path, seg, xOf, yOf) {
   const n = seg.length;
   if (!n) return;
   const xs = new Array(n);
   const ys = new Array(n);
   for (let i = 0; i < n; i++) {
     xs[i] = xOf(seg[i].t);
-    ys[i] = yOf(seg[i][key]);
+    ys[i] = yOf(seg[i].v);
   }
   path.moveTo(xs[0], ys[0]);
   if (n === 1) return;
@@ -249,19 +249,19 @@ function appendSmoothSegment(path, seg, key, xOf, yOf) {
   }
 }
 
-// 窗口内平滑；窗口末水平延伸到下一窗口起点，再垂直落到新窗口数值（通常 0%）
-function buildSeriesLine(segments, key, xOf, yOf) {
+// 窗口内平滑；窗口末水平延伸到下一窗口起点（通常是补入的 0 值重置点），再垂直落到新窗口数值
+function buildSeriesLine(segments, xOf, yOf) {
   const path = new Path2D();
   for (let i = 0; i < segments.length; i++) {
     const seg = segments[i];
-    appendSmoothSegment(path, seg, key, xOf, yOf);
+    appendSmoothSegment(path, seg, xOf, yOf);
     if (i < segments.length - 1) {
       const a = seg[seg.length - 1];
       const b = segments[i + 1][0];
       const ax = xOf(a.t);
-      const ay = yOf(a[key]);
+      const ay = yOf(a.v);
       const bx = xOf(b.t);
-      const by = yOf(b[key]);
+      const by = yOf(b.v);
       path.moveTo(ax, ay);
       path.lineTo(bx, ay);
       path.lineTo(bx, by);
@@ -271,7 +271,7 @@ function buildSeriesLine(segments, key, xOf, yOf) {
 }
 
 // 面积填充路径（含窗口末水平延伸段）
-function buildSeriesFill(segments, key, xOf, yOf, baselineY) {
+function buildSeriesFill(segments, xOf, yOf, baselineY) {
   const path = new Path2D();
   for (let i = 0; i < segments.length; i++) {
     const seg = segments[i];
@@ -281,9 +281,9 @@ function buildSeriesFill(segments, key, xOf, yOf, baselineY) {
     const last = seg[n - 1];
     const lastX = xOf(last.t);
     const nextX = i < segments.length - 1 ? xOf(segments[i + 1][0].t) : lastX;
-    appendSmoothSegment(path, seg, key, xOf, yOf);
+    appendSmoothSegment(path, seg, xOf, yOf);
     // 水平延伸至下一窗口起点后落到基线
-    path.lineTo(nextX, yOf(last[key]));
+    path.lineTo(nextX, yOf(last.v));
     path.lineTo(nextX, baselineY);
     path.lineTo(firstX, baselineY);
     path.closePath();
@@ -297,7 +297,14 @@ function draw() {
   ctx.clearRect(0, 0, w, h);
 
   const points = data && data.points ? data.points : [];
-  if (!points.length) {
+  // 优先使用后端补入窗口归零点后的序列；兼容旧格式/测试桩（无 series 时从 points 映射）
+  const sSeries = data && data.series && Array.isArray(data.series.session)
+    ? data.series.session
+    : points.map((p) => ({ t: p.t, v: p.s }));
+  const wSeries = data && data.series && Array.isArray(data.series.weekly)
+    ? data.series.weekly
+    : points.map((p) => ({ t: p.t, v: p.w }));
+  if (!sSeries.length && !wSeries.length) {
     ctx.fillStyle = '#b8b0b0';
     ctx.font = '13px sans-serif';
     ctx.textAlign = 'center';
@@ -317,26 +324,28 @@ function draw() {
   const botTitleY = topY + topH + panelGap;
   const botY = botTitleY + titleH;
 
-  let t0 = data.from != null ? data.from : points[0].t;
-  let t1 = data.to != null ? data.to : points[points.length - 1].t;
+  let t0 = data.from != null ? data.from : (sSeries[0] || wSeries[0]).t;
+  let t1 = data.to != null ? data.to : (sSeries[sSeries.length - 1] || wSeries[wSeries.length - 1]).t;
   if (t1 <= t0) { t0 -= 3600000; t1 += 3600000; }
   const xOf = (ts) => padL + ((ts - t0) / (t1 - t0)) * plotW;
   const yTop = (v) => topY + (1 - Math.min(100, Math.max(0, v)) / 100) * topH;
   const yBot = (v) => botY + (1 - Math.min(100, Math.max(0, v)) / 100) * botH;
 
   // 路径缓存（悬停重绘不重复做插值）
-  const cacheKey = `${points.length}|${points[0].t}|${points[points.length - 1].t}|${t0}|${t1}|${plotW}|${topH}|${botH}`;
+  const sLast = sSeries[sSeries.length - 1];
+  const wLast = wSeries[wSeries.length - 1];
+  const cacheKey = `${sSeries.length}|${wSeries.length}|${sLast ? `${sLast.t}:${sLast.v}` : ''}|${wLast ? `${wLast.t}:${wLast.v}` : ''}|${t0}|${t1}|${plotW}|${topH}|${botH}`;
   if (pathCache.key !== cacheKey) {
-    const sSeg = splitSegments(points, 's', FIVE_H);
-    const wSeg = splitSegments(points, 'w', WEEK);
+    const sSeg = splitSegments(sSeries, FIVE_H);
+    const wSeg = splitSegments(wSeries, WEEK);
     pathCache = {
       key: cacheKey,
       sessionSegments: sSeg,
       weeklySegments: wSeg,
-      sessionLine: buildSeriesLine(sSeg, 's', xOf, yTop),
-      weeklyLine: buildSeriesLine(wSeg, 'w', xOf, yBot),
-      sessionFill: buildSeriesFill(sSeg, 's', xOf, yTop, topY + topH),
-      weeklyFill: buildSeriesFill(wSeg, 'w', xOf, yBot, botY + botH),
+      sessionLine: buildSeriesLine(sSeg, xOf, yTop),
+      weeklyLine: buildSeriesLine(wSeg, xOf, yBot),
+      sessionFill: buildSeriesFill(sSeg, xOf, yTop, topY + topH),
+      weeklyFill: buildSeriesFill(wSeg, xOf, yBot, botY + botH),
     };
   }
 
@@ -360,7 +369,7 @@ function draw() {
     ctx.fillText(fmtAxisTime(ts), Math.min(Math.max(x, 24), w - 24), botY + botH + 8);
   }
 
-  function drawPanel({ title, titleY, y0, height, color, linePath, fillPath, segments, yOf, latestKey, baselineY, fillGradFrom, fillGradTo, bandColor }) {
+  function drawPanel({ title, titleY, y0, height, color, linePath, fillPath, segments, yOf, lastPoint, baselineY, fillGradFrom, fillGradTo, bandColor }) {
     // 标题
     ctx.font = '600 12px sans-serif';
     ctx.textAlign = 'left';
@@ -428,23 +437,24 @@ function draw() {
     ctx.restore();
 
     // 末端圆点与右侧当前值
-    const last = points[points.length - 1];
-    const lx = xOf(last.t);
-    const ly = yOf(last[latestKey]);
-    ctx.beginPath();
-    ctx.fillStyle = '#fff';
-    ctx.arc(lx, ly, 4.5, 0, Math.PI * 2);
-    ctx.fill();
-    ctx.beginPath();
-    ctx.fillStyle = color;
-    ctx.arc(lx, ly, 3, 0, Math.PI * 2);
-    ctx.fill();
-    ctx.font = '600 11px sans-serif';
-    ctx.textAlign = 'left';
-    ctx.textBaseline = 'middle';
-    ctx.fillStyle = color;
-    const labelY = Math.min(Math.max(ly, y0 + 10), y0 + height - 8);
-    ctx.fillText(`${Math.round(last[latestKey])}%`, padL + plotW + 8, labelY);
+    if (lastPoint) {
+      const lx = xOf(lastPoint.t);
+      const ly = yOf(lastPoint.v);
+      ctx.beginPath();
+      ctx.fillStyle = '#fff';
+      ctx.arc(lx, ly, 4.5, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.beginPath();
+      ctx.fillStyle = color;
+      ctx.arc(lx, ly, 3, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.font = '600 11px sans-serif';
+      ctx.textAlign = 'left';
+      ctx.textBaseline = 'middle';
+      ctx.fillStyle = color;
+      const labelY = Math.min(Math.max(ly, y0 + 10), y0 + height - 8);
+      ctx.fillText(`${Math.round(lastPoint.v)}%`, padL + plotW + 8, labelY);
+    }
   }
 
   drawPanel({
@@ -457,7 +467,7 @@ function draw() {
     fillPath: pathCache.sessionFill,
     segments: pathCache.sessionSegments,
     yOf: yTop,
-    latestKey: 's',
+    lastPoint: sLast,
     baselineY: topY + topH,
     fillGradFrom: 'rgba(255, 94, 138, 0.20)',
     fillGradTo: 'rgba(255, 94, 138, 0.02)',
@@ -473,7 +483,7 @@ function draw() {
     fillPath: pathCache.weeklyFill,
     segments: pathCache.weeklySegments,
     yOf: yBot,
-    latestKey: 'w',
+    lastPoint: wLast,
     baselineY: botY + botH,
     fillGradFrom: 'rgba(255, 159, 28, 0.20)',
     fillGradTo: 'rgba(255, 159, 28, 0.02)',
