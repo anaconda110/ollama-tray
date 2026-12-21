@@ -2,6 +2,19 @@
 
 本项目遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/) 与 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [Unreleased]
+
+### 变更
+- **NewAPI 消耗明细 → NewAPI 数据看板**：原来的「消耗明细（成本）」页是个从未跑通的半成品（凭证始终为空，`cost-detail-history.jsonl` 一直 0 字节），本次整体重做为真正可用的看板。
+  - 数据源改为 NewAPI 自身的聚合接口：`GET /api/data/`（服务端已按「模型 × 小时」聚合，含 `token_used` / `count` / `cache_read_tokens`）与 `GET /api/log/`（逐条使用日志），不再遍历日志做客户端成本估算，也不再使用 Ollama Usage Level 权重。
+  - 新增 `lib/newapi-view.js`（纯函数）：时间范围窗口、时间桶补齐、按模型汇总；配套 `test/newapi.test.js` 单测并纳入 `npm test`。
+  - 详情窗口支持今日 / 7 天 / 30 天切换、总览卡（总 token / 请求数 / 缓存读 / RPM / TPM）、Canvas 双轴趋势图（柱=token、线=请求数，悬停查看数值）、可排序模型表，以及分页的使用日志面板。
+  - 登录会话按响应里的 `access_expires_at` 缓存（v1.0 的 `access_token` 仅 15 分钟有效），401 时自动重登一次并共享并发登录，避免触发 NewAPI 的 429 登录限流；登录失败时对「已开启二次验证」和「旧版 v0.9」给出明确提示而非静默失败。
+  - 新增 `scripts/probe-newapi.js`，用已保存的凭证验证登录 → 用户 → 看板 → 日志 → 统计整条链路。
+
+### 移除
+- 消耗明细的历史落盘（`cost-detail-history.jsonl`）、详情页「历史文件」按钮及对应的 `detail:openHistory` IPC。
+
 ## [1.2.1] - 2026-12-17
 
 ### 修复

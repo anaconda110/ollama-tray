@@ -20,9 +20,11 @@ contextBridge.exposeInMainWorld('api', {
   // 额度历史
   openHistory: () => ipcRenderer.invoke('history:open'),
   loadHistory: (range) => ipcRenderer.invoke('history:load', range),
-  // 消耗明细
+  // 数据看板（NewAPI）
   detailRefresh: () => ipcRenderer.invoke('detail:refresh'),
-  detailOpenHistory: () => ipcRenderer.invoke('detail:openHistory'),
+  newapiStatus: () => ipcRenderer.invoke('newapi:status'),
+  newapiDashboard: (range) => ipcRenderer.invoke('newapi:dashboard', range),
+  newapiLogs: (opts) => ipcRenderer.invoke('newapi:logs', opts),
   newapiSaveConfig: (cfg) => ipcRenderer.invoke('newapi:saveConfig', cfg),
   newapiClearConfig: () => ipcRenderer.invoke('newapi:clearConfig'),
   newapiConfig: () => ipcRenderer.invoke('newapi:config'),
