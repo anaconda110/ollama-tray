@@ -1,185 +1,827 @@
-// detail.js —— 消耗明细（成本）页渲染
+// detail.js —— NewAPI 数据看板（消耗明细页）
+// 仅通过 preload 暴露的 window.api 访问主进程，不直接 require Node/Electron。
 const $ = (id) => document.getElementById(id);
 
-let currentCost = null;
-let currentModels = [];
-let sortKey = 'relativeCost';
-let sortAsc = false;
+// 时间范围定义（与 lib/newapi-view.js 的 RANGES 对应；渲染层无法 require，故本地映射）
+const RANGES = {
+  '24h': { label: '今日', interval: 'hour' },
+  '7d': { label: '7 天', interval: 'day' },
+  '30d': { label: '30 天', interval: 'day' },
+};
+const RANGE_BUTTONS = [
+  ['rangeToday', '24h'],
+  ['range7d', '7d'],
+  ['range30d', '30d'],
+];
+
+// ─── 页面状态 ───
+const state = {
+  range: '7d',          // 当前时间范围：24h / 7d / 30d
+  tab: 'dashboard',     // 当前标签：dashboard / logs
+  sortKey: 'tokens',    // 模型表排序键
+  sortAsc: false,       // 排序方向
+  view: null,           // buildView 产出的看板对象
+  user: null,           // newapi:status 返回的用户信息
+  logs: null,           // 日志分页结果
+  logsLoaded: false,    // 日志是否已加载（首次切到日志标签才拉取）
+  logsLoading: false,
+  logPage: 1,
+  logPageSize: 50,
+  hoverIndex: -1,       // 趋势图悬停桶下标
+  refreshing: false,
+  lastDashboardAt: 0,   // 上次看板数据时间，用于防抖重复请求
+};
 
 // ─── 状态徽章 ───
 function setStatus(text, kind) {
   const badge = $('statusBadge');
   const txt = $('statusText');
-  badge.classList.remove('warn', 'error');
-  if (kind === 'warn') badge.classList.add('warn');
-  if (kind === 'error') badge.classList.add('error');
-  txt.textContent = text;
+  if (badge) {
+    badge.classList.remove('warn', 'error');
+    if (kind === 'warn') badge.classList.add('warn');
+    if (kind === 'error') badge.classList.add('error');
+  }
+  if (txt) txt.textContent = text;
 }
 
-// ─── 数字格式化 ───
+// ─── 格式化工具 ───
+// 数字压缩为 K / M / B
 function fmtNum(n) {
-  if (n == null || isNaN(n)) return '–';
-  const abs = Math.abs(n);
-  if (abs >= 1e9) return (n / 1e9).toFixed(2) + 'B';
-  if (abs >= 1e6) return (n / 1e6).toFixed(2) + 'M';
-  if (abs >= 1e4) return (n / 1e3).toFixed(1) + 'K';
-  return String(Math.round(n));
-}
-function fmtPct(n) {
-  if (n == null || isNaN(n)) return '–';
-  return n.toFixed(2) + '%';
+  if (n == null || isNaN(Number(n))) return '–';
+  const v = Number(n);
+  const abs = Math.abs(v);
+  if (abs >= 1e9) return (v / 1e9).toFixed(2) + 'B';
+  if (abs >= 1e6) return (v / 1e6).toFixed(2) + 'M';
+  if (abs >= 1e3) return (v / 1e3).toFixed(1) + 'K';
+  return String(Math.round(v));
 }
 
-// ─── 渲染总览卡 ───
-function renderSummary(total) {
-  $('sumTokens').textContent = fmtNum(total.tokens);
-  $('sumCalls').textContent = fmtNum(total.calls);
-  $('sum5h').textContent = fmtPct(total.fiveHourUsed);
-  $('sumWeek').textContent = fmtPct(total.weeklyUsed);
+// 完整数字（千分位），用于 title 提示
+function fmtFull(n) {
+  const v = Number(n);
+  if (!isFinite(v)) return '–';
+  return v.toLocaleString('zh-CN');
 }
 
-// ─── 渲染表格 ───
-function renderTable(models) {
-  const tbody = $('modelRows');
-  tbody.innerHTML = '';
-  for (const m of models) {
-    const tr = document.createElement('tr');
-    const share = m.relativeRatio || 0;
-    tr.innerHTML = `
-      <td class="model-cell">${escapeHtml(m.model)}</td>
-      <td class="num">${fmtNum(m.calls)}</td>
-      <td class="num">${fmtNum(m.prompt)}</td>
-      <td class="num">${fmtNum(m.completion)}</td>
-      <td class="num">${fmtNum(m.tokens)}</td>
-      <td class="num">${m.weight ?? 1}×</td>
-      <td class="num">${fmtNum(m.relativeCost)}</td>
-      <td class="num">${m.relativeRatio}%</td>
-      <td class="num">${fmtPct(m.shareFiveHour)}</td>
-      <td class="num">${fmtPct(m.shareWeekly)}</td>
-    `;
-    tbody.appendChild(tr);
-  }
+// 耗时（秒）
+function fmtSecs(v) {
+  const n = Number(v);
+  if (!isFinite(n) || n < 0) return '–';
+  return n < 10 ? (Math.round(n * 10) / 10).toFixed(1) + 's' : Math.round(n) + 's';
 }
 
+function pad2(n) {
+  return n < 10 ? '0' + n : String(n);
+}
+
+// 本地 HH:mm:ss
+function fmtClock(ms) {
+  const d = new Date(ms);
+  if (isNaN(d.getTime())) return '–';
+  return `${pad2(d.getHours())}:${pad2(d.getMinutes())}:${pad2(d.getSeconds())}`;
+}
+
+function fmtClockFromNow() {
+  return fmtClock(Date.now());
+}
+
+// 横轴刻度：hour → HH:mm，day → MM-DD
+function fmtBucketLabel(ms, interval) {
+  const d = new Date(ms);
+  if (isNaN(d.getTime())) return '';
+  if (interval === 'day') return `${pad2(d.getMonth() + 1)}-${pad2(d.getDate())}`;
+  return `${pad2(d.getHours())}:${pad2(d.getMinutes())}`;
+}
+
+// 悬停角标：日期 + 小时
+function fmtBucketFull(ms, interval) {
+  const d = new Date(ms);
+  if (isNaN(d.getTime())) return '–';
+  const date = `${pad2(d.getMonth() + 1)}-${pad2(d.getDate())}`;
+  if (interval === 'day') return date;
+  return `${date} ${pad2(d.getHours())}:${pad2(d.getMinutes())}`;
+}
+
+// 所有插入 DOM 的用户字符串都必须经过转义
 function escapeHtml(s) {
-  return String(s).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+  return String(s == null ? '' : s).replace(/[&<>"']/g, (ch) => ({
+    '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;',
+  }[ch]));
 }
 
-// ─── 原生 Canvas 柱状图（各模型相对成本占比）───
-function renderChart(models) {
-  const canvas = $('shareChart');
-  const ctx = canvas.getContext('2d');
-  const dpr = window.devicePixelRatio || 1;
-  const w = canvas.clientWidth;
-  const h = canvas.clientHeight || 220;
-  canvas.width = w * dpr;
-  canvas.height = h * dpr;
-  ctx.scale(dpr, dpr);
-  ctx.clearRect(0, 0, w, h);
+// ─── 总览卡 ───
+function setCard(id, value, fullValue) {
+  const el = $(id);
+  if (!el) return;
+  el.textContent = value == null ? '–' : String(value);
+  if (fullValue != null) el.title = fullValue;
+}
 
-  const top = models.slice(0, 10);
-  if (!top.length) { ctx.fillStyle = '#b8b0b0'; ctx.fillText('暂无数据', 20, 40); return; }
+function renderSummary(summary) {
+  const s = summary || {};
+  setCard('sumTokens', fmtNum(s.tokens), fmtFull(s.tokens));
+  setCard('sumRequests', fmtNum(s.requests), fmtFull(s.requests));
+  setCard('sumCacheRead', fmtNum(s.cacheRead), fmtFull(s.cacheRead));
+  setCard('sumRpm', fmtNum(s.rpm), fmtFull(s.rpm));
+  setCard('sumTpm', fmtNum(s.tpm), fmtFull(s.tpm));
+}
 
-  const max = Math.max(1, ...top.map((m) => m.relativeCost));
-  const padLeft = 120, padRight = 20, padTop = 12, padBottom = 30;
-  const chartW = w - padLeft - padRight;
-  const chartH = h - padTop - padBottom;
-  const barGap = 6;
-  const barW = (chartW - barGap * (top.length - 1)) / top.length;
-
-  // 网格线
-  ctx.strokeStyle = '#f0eae8';
-  ctx.fillStyle = '#b8b0b0';
-  ctx.font = '11px sans-serif';
-  ctx.textAlign = 'right';
-  for (let i = 0; i <= 4; i++) {
-    const y = padTop + (chartH / 4) * i;
-    ctx.beginPath(); ctx.moveTo(padLeft, y); ctx.lineTo(w - padRight, y); ctx.stroke();
-    const val = max * (1 - i / 4);
-    ctx.fillText(fmtNum(val), padLeft - 8, y + 4);
+// ─── 模型表 ───
+function compareModels(a, b) {
+  const key = state.sortKey;
+  if (key === 'model') {
+    const r = String(a.model || '').localeCompare(String(b.model || ''));
+    return state.sortAsc ? r : -r;
   }
-
-  // 柱
-  top.forEach((m, idx) => {
-    const bh = (m.relativeCost / max) * chartH;
-    const x = padLeft + idx * (barW + barGap);
-    const y = padTop + chartH - bh;
-    const grad = ctx.createLinearGradient(0, y, 0, padTop + chartH);
-    grad.addColorStop(0, '#ff5e8a');
-    grad.addColorStop(1, '#ff8fb1');
-    ctx.fillStyle = grad;
-    ctx.beginPath();
-    ctx.roundRect(x, y, barW, bh, 4);
-    ctx.fill();
-    // 标签（旋转）
-    ctx.fillStyle = '#8a7e7e';
-    ctx.textAlign = 'right';
-    ctx.save();
-    ctx.translate(x + barW / 2, padTop + chartH + 6);
-    ctx.rotate(-Math.PI / 6);
-    ctx.fillText(shortName(m.model), 0, 0);
-    ctx.restore();
-  });
+  const av = Number(a[key]) || 0;
+  const bv = Number(b[key]) || 0;
+  return state.sortAsc ? av - bv : bv - av;
 }
 
-function shortName(name) {
-  const s = String(name);
-  return s.length > 14 ? s.slice(0, 13) + '…' : s;
+function renderModels(models) {
+  const tbody = $('modelRows');
+  if (!tbody) return;
+  const list = Array.isArray(models) ? models : [];
+  const sorted = [...list].sort(compareModels);
+  if (!sorted.length) {
+    tbody.innerHTML = '<tr><td colspan="5" class="empty">暂无数据</td></tr>';
+    return;
+  }
+  tbody.innerHTML = sorted.map((m) => {
+    const share = Number(m.share) || 0;
+    const width = Math.max(0, Math.min(100, share));
+    return `<tr>
+      <td class="model-cell" title="${escapeHtml(m.model)}">${escapeHtml(m.model || '–')}</td>
+      <td class="num" title="${escapeHtml(fmtFull(m.tokens))}">${fmtNum(m.tokens)}</td>
+      <td class="num" title="${escapeHtml(fmtFull(m.requests))}">${fmtNum(m.requests)}</td>
+      <td class="num" title="${escapeHtml(fmtFull(m.cacheRead))}">${fmtNum(m.cacheRead)}</td>
+      <td class="bar-cell"><span class="ratio-track" style="display:inline-block;width:90px;height:8px;border-radius:999px;background:#f0eae8;overflow:hidden;vertical-align:middle"><span class="ratio-bar" style="width:${width.toFixed(1)}%;vertical-align:top"></span></span><span class="share-num">${share.toFixed(1)}%</span></td>
+    </tr>`;
+  }).join('');
 }
 
-// ─── 排序 ───
-function applySort() {
-  currentModels.sort((a, b) => {
-    const av = a[sortKey], bv = b[sortKey];
-    if (typeof av === 'number' && typeof bv === 'number') return sortAsc ? av - bv : bv - av;
-    return sortAsc ? String(av).localeCompare(String(bv)) : String(bv).localeCompare(String(av));
-  });
-  renderTable(currentModels);
-}
-
-document.querySelectorAll('#modelTable thead th').forEach((th) => {
-  th.addEventListener('click', () => {
+function syncSortHeaders() {
+  document.querySelectorAll('#modelTable thead th').forEach((th) => {
     const key = th.dataset.key;
-    if (sortKey === key) sortAsc = !sortAsc;
-    else { sortKey = key; sortAsc = false; }
-    applySort();
+    const on = !!key && key === state.sortKey;
+    th.classList.toggle('sorted', on);
+    th.classList.toggle('sorted-asc', on && state.sortAsc);
+    th.classList.toggle('sorted-desc', on && !state.sortAsc);
+    if (on) th.setAttribute('aria-sort', state.sortAsc ? 'ascending' : 'descending');
+    else th.removeAttribute('aria-sort');
   });
-});
-
-// ─── 主渲染 ───
-function render(cost) {
-  currentCost = cost;
-  currentModels = [...cost.models];
-  renderSummary(cost.total);
-  renderTable(currentModels);
-  renderChart(currentModels);
-  const hasData = cost.models.length > 0;
-  setStatus(hasData ? '已更新' : '无数据', hasData ? '' : 'warn');
 }
 
-function renderError(code) {
-  if (code === 'NO_NEWAPI' || code === 'NO_CONFIG') {
-    setStatus('未配置 NewAPI 凭证', 'warn');
-    $('footNote').textContent = '请在设置中配置 NewAPI 地址/账号/密码后查看成本明细。';
+function onSortClick(key) {
+  if (!key) return;
+  if (state.sortKey === key) {
+    state.sortAsc = !state.sortAsc;
   } else {
-    setStatus('获取失败', 'error');
+    state.sortKey = key;
+    state.sortAsc = key === 'model'; // 文本默认升序，数值默认降序
+  }
+  syncSortHeaders();
+  if (state.view) renderModels(state.view.models);
+}
+
+// ─── 趋势图（原生 Canvas 2D，双轴：柱=token，线=请求数）───
+let chartGeo = null;   // { left, plotW, slot, n, interval, buckets }
+let tipEl = null;
+let rafId = 0;
+
+function scheduleDraw() {
+  if (rafId) return;
+  rafId = requestAnimationFrame(() => {
+    rafId = 0;
+    drawChart();
+  });
+}
+
+function ensureTip() {
+  if (tipEl && document.body.contains(tipEl)) return tipEl;
+  tipEl = document.createElement('div');
+  tipEl.className = 'chart-tip';
+  tipEl.style.cssText = [
+    'position:fixed', 'z-index:20', 'pointer-events:none', 'display:none',
+    'padding:5px 9px', 'border-radius:8px', 'background:rgba(42,31,31,0.92)',
+    'color:#fff', 'font-size:11px', 'line-height:1.5', 'white-space:nowrap',
+    'box-shadow:0 4px 14px rgba(0,0,0,0.18)',
+  ].join(';');
+  document.body.appendChild(tipEl);
+  return tipEl;
+}
+
+function showTip(clientX, clientY, text) {
+  const el = ensureTip();
+  el.textContent = text;
+  el.style.display = 'block';
+  const pad = 12;
+  const rect = el.getBoundingClientRect();
+  let x = clientX + pad;
+  let y = clientY + pad;
+  if (x + rect.width > window.innerWidth - 4) x = clientX - rect.width - pad;
+  if (y + rect.height > window.innerHeight - 4) y = clientY - rect.height - pad;
+  el.style.left = Math.max(4, x) + 'px';
+  el.style.top = Math.max(4, y) + 'px';
+}
+
+function hideTip() {
+  if (tipEl) tipEl.style.display = 'none';
+}
+
+function clearHover() {
+  if (state.hoverIndex === -1) return;
+  state.hoverIndex = -1;
+  hideTip();
+  drawChart();
+}
+
+function drawChart() {
+  const canvas = $('trendChart');
+  if (!canvas || typeof canvas.getContext !== 'function') return;
+  const ctx = canvas.getContext('2d');
+  if (!ctx) return;
+
+  const dpr = window.devicePixelRatio || 1;
+  const w = Math.max(1, canvas.clientWidth || (canvas.parentElement && canvas.parentElement.clientWidth) || 800);
+  const h = Math.max(1, canvas.clientHeight || 220);
+  if (canvas.width !== Math.round(w * dpr) || canvas.height !== Math.round(h * dpr)) {
+    canvas.width = Math.round(w * dpr);
+    canvas.height = Math.round(h * dpr);
+  }
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  ctx.clearRect(0, 0, w, h);
+  ctx.font = '11px "PingFang SC", "Segoe UI", system-ui, sans-serif';
+
+  const view = state.view;
+  const buckets = view && Array.isArray(view.buckets) ? view.buckets : [];
+  const interval = (view && view.interval) || RANGES[state.range].interval;
+  const pad = { l: 54, r: 54, t: 16, b: 26 };
+  const plotW = Math.max(1, w - pad.l - pad.r);
+  const plotH = Math.max(1, h - pad.t - pad.b);
+
+  if (!buckets.length) {
+    chartGeo = null;
+    ctx.fillStyle = '#b8b0b0';
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.fillText('暂无数据', w / 2, h / 2);
+    ctx.textBaseline = 'alphabetic';
+    return;
+  }
+
+  const n = buckets.length;
+  const slot = plotW / n;
+  let maxTok = 0;
+  let maxReq = 0;
+  for (const b of buckets) {
+    if ((b.tokens || 0) > maxTok) maxTok = b.tokens || 0;
+    if ((b.requests || 0) > maxReq) maxReq = b.requests || 0;
+  }
+  if (!(maxTok > 0)) maxTok = 1;
+  if (!(maxReq > 0)) maxReq = 1;
+
+  // 网格线 + 左右双轴刻度
+  const steps = 4;
+  ctx.textBaseline = 'middle';
+  for (let i = 0; i <= steps; i++) {
+    const y = pad.t + (plotH / steps) * i;
+    ctx.strokeStyle = '#f0eae8';
+    ctx.beginPath();
+    ctx.moveTo(pad.l, y + 0.5);
+    ctx.lineTo(pad.l + plotW, y + 0.5);
+    ctx.stroke();
+    const ratio = 1 - i / steps;
+    ctx.textAlign = 'right';
+    ctx.fillStyle = '#b8b0b0';
+    ctx.fillText(fmtNum(maxTok * ratio), pad.l - 8, y);
+    ctx.textAlign = 'left';
+    ctx.fillStyle = '#9db3d8';
+    ctx.fillText(fmtNum(maxReq * ratio), pad.l + plotW + 8, y);
+  }
+  ctx.textBaseline = 'alphabetic';
+
+  // 柱状：token（左轴）
+  const barW = Math.max(1, Math.min(26, slot * 0.62));
+  buckets.forEach((b, i) => {
+    const tokens = b.tokens || 0;
+    const cx = pad.l + slot * i + slot / 2;
+    const bh = (tokens / maxTok) * plotH;
+    const y = pad.t + plotH - bh;
+    const x = cx - barW / 2;
+    const hovered = i === state.hoverIndex;
+    const grad = ctx.createLinearGradient(0, y, 0, pad.t + plotH);
+    if (hovered) {
+      grad.addColorStop(0, '#ff3d75');
+      grad.addColorStop(1, '#ff6f9c');
+    } else {
+      grad.addColorStop(0, '#ff5e8a');
+      grad.addColorStop(1, '#ffb3c7');
+    }
+    ctx.fillStyle = grad;
+    const height = Math.max(bh, tokens > 0 ? 1 : 0);
+    ctx.beginPath();
+    if (height > 0) {
+      const r = Math.min(4, barW / 2, height / 2);
+      if (typeof ctx.roundRect === 'function') ctx.roundRect(x, y, barW, height, r);
+      else ctx.rect(x, y, barW, height);
+      ctx.fill();
+    }
+  });
+
+  // 折线：请求数（右轴）
+  ctx.strokeStyle = '#5b8def';
+  ctx.lineWidth = 2;
+  ctx.lineJoin = 'round';
+  ctx.beginPath();
+  buckets.forEach((b, i) => {
+    const cx = pad.l + slot * i + slot / 2;
+    const y = pad.t + plotH - ((b.requests || 0) / maxReq) * plotH;
+    if (i === 0) ctx.moveTo(cx, y);
+    else ctx.lineTo(cx, y);
+  });
+  ctx.stroke();
+  if (n <= 60) {
+    ctx.fillStyle = '#5b8def';
+    buckets.forEach((b, i) => {
+      const cx = pad.l + slot * i + slot / 2;
+      const y = pad.t + plotH - ((b.requests || 0) / maxReq) * plotH;
+      ctx.beginPath();
+      ctx.arc(cx, y, 2, 0, Math.PI * 2);
+      ctx.fill();
+    });
+  }
+
+  // 悬停竖线
+  if (state.hoverIndex >= 0 && state.hoverIndex < n) {
+    const cx = pad.l + slot * state.hoverIndex + slot / 2;
+    ctx.strokeStyle = 'rgba(42,31,31,0.28)';
+    ctx.lineWidth = 1;
+    ctx.setLineDash([4, 3]);
+    ctx.beginPath();
+    ctx.moveTo(cx, pad.t);
+    ctx.lineTo(cx, pad.t + plotH);
+    ctx.stroke();
+    ctx.setLineDash([]);
+  }
+
+  // 横轴标签（最多约 6 个）
+  ctx.fillStyle = '#b8b0b0';
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'top';
+  const labelStep = Math.max(1, Math.ceil(n / 6));
+  for (let i = 0; i < n; i += labelStep) {
+    const cx = pad.l + slot * i + slot / 2;
+    ctx.fillText(fmtBucketLabel(buckets[i].t, interval), cx, pad.t + plotH + 8);
+  }
+  ctx.textBaseline = 'alphabetic';
+
+  chartGeo = { left: pad.l, plotW, slot, n, interval, buckets };
+}
+
+function onChartMove(e) {
+  const canvas = $('trendChart');
+  const g = chartGeo;
+  if (!canvas || !g) return;
+  const rect = canvas.getBoundingClientRect();
+  const x = e.clientX - rect.left;
+  if (x < g.left || x > g.left + g.plotW) {
+    clearHover();
+    return;
+  }
+  let idx = Math.floor((x - g.left) / g.slot);
+  if (idx < 0) idx = 0;
+  if (idx >= g.n) idx = g.n - 1;
+  state.hoverIndex = idx;
+  drawChart();
+  const b = g.buckets[idx];
+  showTip(
+    e.clientX,
+    e.clientY,
+    `${fmtBucketFull(b.t, g.interval)} · token ${fmtFull(b.tokens)} · 请求 ${fmtFull(b.requests)}`
+  );
+}
+
+function onChartLeave() {
+  clearHover();
+}
+
+// ─── 日志表 ───
+function renderLogs() {
+  const tbody = $('logRows');
+  const info = $('logPageInfo');
+  const prev = $('logPrev');
+  const next = $('logNext');
+  const res = state.logs;
+
+  if (!res) {
+    if (tbody) tbody.innerHTML = '<tr><td colspan="8" class="empty">暂无日志</td></tr>';
+    if (info) info.textContent = '第 1 / 1 页，共 0 条';
+    if (prev) prev.disabled = true;
+    if (next) next.disabled = true;
+    return;
+  }
+
+  const pageSize = Number(res.pageSize) || state.logPageSize || 1;
+  const total = Number(res.total) || 0;
+  const totalPages = Math.max(1, Math.ceil(total / pageSize));
+  const page = Math.max(1, Number(res.page) || state.logPage || 1);
+
+  const filterEl = $('logFilterModel');
+  const filter = filterEl ? String(filterEl.value || '').trim().toLowerCase() : '';
+  const all = Array.isArray(res.items) ? res.items : [];
+  const items = filter
+    ? all.filter((it) => String(it.model || '').toLowerCase().includes(filter))
+    : all;
+
+  if (tbody) {
+    if (!items.length) {
+      tbody.innerHTML = `<tr><td colspan="8" class="empty">${filter ? '本页没有匹配的模型' : '暂无日志'}</td></tr>`;
+    } else {
+      tbody.innerHTML = items.map((it) => {
+        const streamText = it.stream ? '流式' : '非流式';
+        return `<tr>
+          <td class="time-cell">${escapeHtml(fmtClock(it.ts))}</td>
+          <td class="model-cell" title="${escapeHtml(it.model)}">${escapeHtml(it.model || '–')}</td>
+          <td>${escapeHtml(it.tokenName || '–')}</td>
+          <td class="num" title="${escapeHtml(fmtFull(it.prompt))}">${fmtNum(it.prompt)}</td>
+          <td class="num" title="${escapeHtml(fmtFull(it.completion))}">${fmtNum(it.completion)}</td>
+          <td class="num">${escapeHtml(fmtSecs(it.useTime))}</td>
+          <td><span class="tag${it.stream ? ' tag--ok' : ''}">${streamText}</span></td>
+          <td>${escapeHtml(it.channel || '–')}</td>
+        </tr>`;
+      }).join('');
+    }
+  }
+
+  if (info) {
+    let text = `第 ${page} / ${totalPages} 页，共 ${total} 条`;
+    if (filter) text += `（本页匹配 ${items.length} 条）`;
+    info.textContent = text;
+  }
+  if (prev) prev.disabled = page <= 1;
+  if (next) next.disabled = page >= totalPages;
+}
+
+function setLogBusy(busy) {
+  const prev = $('logPrev');
+  const next = $('logNext');
+  if (busy) {
+    if (prev) prev.disabled = true;
+    if (next) next.disabled = true;
   }
 }
 
-// ─── 事件 ───
-$('refreshBtn').addEventListener('click', async () => {
+let logsSeq = 0;
+
+async function loadLogs(page) {
+  const fn = window.api && window.api.newapiLogs;
+  if (typeof fn !== 'function') {
+    handleError('NO_NEWAPI');
+    return;
+  }
+  const seq = ++logsSeq;
+  const range = state.range;
+  const targetPage = Math.max(1, Number(page) || 1);
+  state.logsLoading = true;
+  setLogBusy(true);
+  let ok = false;
+  const info = $('logPageInfo');
+  if (info) info.textContent = '加载中…';
+  try {
+    const r = await fn({ range, page: targetPage, pageSize: state.logPageSize });
+    if (seq !== logsSeq) return; // 已有更新的请求，丢弃旧结果
+    if (r && r.ok && r.result) {
+      ok = true;
+      state.logs = r.result;
+      state.logPage = Number(r.result.page) || targetPage;
+      state.logsLoaded = true;
+      setStatus(`日志已更新 ${fmtClockFromNow()}`, '');
+    } else {
+      if (info) info.textContent = '加载失败';
+      handleError((r && r.code) || 'FAILED');
+    }
+  } catch (e) {
+    if (seq !== logsSeq) return;
+    if (info) info.textContent = '加载失败';
+    handleError((e && e.message) || 'FAILED');
+  } finally {
+    if (seq === logsSeq) {
+      state.logsLoading = false;
+      // 成功后或已有旧数据时重绘（恢复分页按钮状态）；首次加载失败保留「加载失败」提示
+      if (ok || state.logs) renderLogs();
+    }
+  }
+}
+
+function onLogPrev() {
+  if (state.logsLoading) return;
+  const res = state.logs;
+  if (!res) return;
+  const page = Number(res.page) || state.logPage || 1;
+  if (page <= 1) return;
+  void loadLogs(page - 1);
+}
+
+function onLogNext() {
+  if (state.logsLoading) return;
+  const res = state.logs;
+  if (!res) return;
+  const pageSize = Number(res.pageSize) || state.logPageSize || 1;
+  const total = Number(res.total) || 0;
+  const totalPages = Math.max(1, Math.ceil(total / pageSize));
+  const page = Number(res.page) || state.logPage || 1;
+  if (page >= totalPages) return;
+  void loadLogs(page + 1);
+}
+
+// ─── 看板加载 ───
+let dashInFlight = null;
+let dashInFlightRange = null;
+let dashSeq = 0;
+
+// 把 buildView 产出的 view 应用到页面（看板与兼容刷新共用）
+function applyView(view) {
+  if (!view) return;
+  state.range = RANGES[view.range] ? view.range : state.range;
+  syncRangeButtons();
+  state.view = view;
+  state.hoverIndex = -1;
+  hideTip();
+  renderSummary(view.summary);
+  renderModels(view.models);
+  drawChart();
+  updateFootNote(view);
+  state.lastDashboardAt = Date.now();
+}
+
+function loadDashboard(range) {
+  const target = RANGES[range] ? range : '7d';
+  if (dashInFlight && dashInFlightRange === target) return dashInFlight;
+
+  const fn = window.api && window.api.newapiDashboard;
+  if (typeof fn !== 'function') {
+    handleError('NO_NEWAPI');
+    return Promise.resolve();
+  }
+
+  const seq = ++dashSeq;
+  setStatus('加载中…');
+  const p = (async () => {
+    try {
+      const r = await fn(target);
+      if (seq !== dashSeq) return; // 已有更新的请求，丢弃旧结果
+      if (r && r.ok && r.view) {
+        applyView(r.view);
+        setStatus(`已更新 ${fmtClockFromNow()}`, '');
+      } else {
+        handleError((r && r.code) || 'FAILED');
+      }
+    } catch (e) {
+      if (seq !== dashSeq) return;
+      handleError((e && e.message) || 'FAILED');
+    }
+  })();
+
+  dashInFlight = p;
+  dashInFlightRange = target;
+  p.finally(() => {
+    if (dashInFlight === p) {
+      dashInFlight = null;
+      dashInFlightRange = null;
+    }
+  });
+  return p;
+}
+
+function updateFootNote(view) {
+  const note = $('footNote');
+  if (!note) return;
+  const label = (RANGES[view.range] && RANGES[view.range].label) || view.range || '';
+  const when = view.generatedAt ? new Date(view.generatedAt) : new Date();
+  let text = `数据源：NewAPI 全局数据看板 · 区间：${label} · 更新于 ${fmtClock(when.getTime())}`;
+  if (state.user && state.user.username) {
+    text += ` · 账号：${state.user.username}`;
+  }
+  note.textContent = text;
+}
+
+// ─── 错误处理 ───
+function handleError(code) {
+  const c = code == null ? '' : String(code);
+  const note = $('footNote');
+  if (c === 'NO_NEWAPI' || c === 'NO_CONFIG') {
+    setStatus('未配置 NewAPI 凭证', 'warn');
+    if (note) note.textContent = '未配置 NewAPI 凭证：请到「设置」页填写 NewAPI 服务器地址、管理员账号与密码。';
+    return;
+  }
+  setStatus(c ? `错误：${c}` : '获取失败', 'error');
+  if (note) note.textContent = `请求 NewAPI 失败（${c || '未知错误'}）。请检查网络与服务器地址后重试。`;
+}
+
+// ─── 空状态 ───
+function renderEmpty() {
+  renderSummary({});
+  renderModels([]);
+  state.view = null;
+  state.hoverIndex = -1;
+  hideTip();
+  drawChart();
+  state.logs = null;
+  state.logsLoaded = false;
+  renderLogs();
+}
+
+// ─── 时间范围 / 标签 ───
+function syncRangeButtons() {
+  for (const [id, range] of RANGE_BUTTONS) {
+    const btn = $(id);
+    if (!btn) continue;
+    const on = range === state.range;
+    btn.classList.toggle('active', on);
+    btn.setAttribute('aria-pressed', on ? 'true' : 'false');
+  }
+}
+
+function setRange(range) {
+  if (!RANGES[range]) return;
+  if (range === state.range) {
+    syncRangeButtons();
+    return;
+  }
+  state.range = range;
+  state.logsLoaded = false; // 范围变了，日志需按新范围重拉
+  syncRangeButtons();
+  void loadDashboard(range);
+  if (state.tab === 'logs') void loadLogs(1);
+}
+
+function showPanel(el, visible) {
+  if (!el) return;
+  el.classList.toggle('hidden', !visible);
+  if (visible) {
+    el.hidden = false;
+    el.removeAttribute('hidden');
+    el.style.display = '';
+  } else {
+    el.hidden = true;
+    el.setAttribute('hidden', '');
+    el.style.display = 'none';
+  }
+}
+
+function setTab(tab) {
+  const next = tab === 'logs' ? 'logs' : 'dashboard';
+  state.tab = next;
+  const tDash = $('tabDashboard');
+  const tLogs = $('tabLogs');
+  if (tDash) {
+    tDash.classList.toggle('active', next === 'dashboard');
+    tDash.setAttribute('aria-selected', next === 'dashboard' ? 'true' : 'false');
+  }
+  if (tLogs) {
+    tLogs.classList.toggle('active', next === 'logs');
+    tLogs.setAttribute('aria-selected', next === 'logs' ? 'true' : 'false');
+  }
+  showPanel($('panelDashboard'), next === 'dashboard');
+  showPanel($('panelLogs'), next === 'logs');
+  if (next === 'dashboard') scheduleDraw(); // 面板隐藏时 canvas 尺寸为 0，切回需重绘
+  if (next === 'logs' && !state.logsLoaded) void loadLogs(1);
+}
+
+// ─── 刷新 ───
+let reloadTimer = null;
+
+function scheduleReload() {
+  if (reloadTimer) clearTimeout(reloadTimer);
+  reloadTimer = setTimeout(() => {
+    reloadTimer = null;
+    if (Date.now() - state.lastDashboardAt < 1000) return; // 刚拉过，避免重复请求
+    void loadDashboard(state.range);
+    if (state.tab === 'logs' && state.logsLoaded) void loadLogs(state.logPage);
+  }, 200);
+}
+
+async function onRefresh() {
+  if (state.refreshing) return;
+  state.refreshing = true;
   setStatus('刷新中…');
-  const r = await window.api.detailRefresh();
-  if (r && r.ok) { /* detail-update 事件会推送数据 */ }
-  else renderError(r?.code || 'FAILED');
-});
-$('historyBtn').addEventListener('click', () => window.api.detailOpenHistory());
+  try {
+    let handled = false;
+    // detail:refresh 为保留接口（主进程返回 7d 看板视图）；仅 7d 时直接消费，避免重复请求
+    if (state.range === '7d' && window.api && typeof window.api.detailRefresh === 'function') {
+      try {
+        const r = await window.api.detailRefresh();
+        if (r && r.ok && r.view && r.view.range === '7d') {
+          applyView(r.view);
+          setStatus(`已更新 ${fmtClockFromNow()}`, '');
+          handled = true;
+        } else if (r && r.ok === false) {
+          handleError(r.code || r.error || 'FAILED');
+          handled = true;
+        }
+      } catch (_) { /* 回退到看板接口 */ }
+    }
+    if (!handled) await loadDashboard(state.range);
+    if (state.tab === 'logs' && state.logsLoaded) await loadLogs(state.logPage);
+  } finally {
+    state.refreshing = false;
+  }
+}
 
-window.api.onDetailUpdate((cost) => render(cost));
+// ─── 事件绑定 ───
+function bindEvents() {
+  const refresh = $('refreshBtn');
+  if (refresh) refresh.addEventListener('click', onRefresh);
 
-// ─── 初始加载 ───
-(async () => {
-  const r = await window.api.detailRefresh();
-  if (r && r.ok && r.cost) render(r.cost);
-  else if (r && !r.ok) renderError(r.code || 'FAILED');
-})();
+  for (const [id, range] of RANGE_BUTTONS) {
+    const btn = $(id);
+    if (btn) btn.addEventListener('click', () => setRange(range));
+  }
+
+  const tDash = $('tabDashboard');
+  const tLogs = $('tabLogs');
+  if (tDash) tDash.addEventListener('click', () => setTab('dashboard'));
+  if (tLogs) tLogs.addEventListener('click', () => setTab('logs'));
+
+  document.querySelectorAll('#modelTable thead th').forEach((th) => {
+    if (!th.dataset.key) return;
+    th.addEventListener('click', () => onSortClick(th.dataset.key));
+  });
+
+  const canvas = $('trendChart');
+  if (canvas) {
+    canvas.addEventListener('mousemove', onChartMove);
+    canvas.addEventListener('mouseleave', onChartLeave);
+  }
+
+  const prev = $('logPrev');
+  const next = $('logNext');
+  if (prev) prev.addEventListener('click', onLogPrev);
+  if (next) next.addEventListener('click', onLogNext);
+
+  const filter = $('logFilterModel');
+  if (filter) filter.addEventListener('input', () => renderLogs());
+
+  window.addEventListener('resize', scheduleDraw);
+  if (typeof ResizeObserver === 'function' && canvas) {
+    try {
+      new ResizeObserver(() => scheduleDraw()).observe(canvas);
+    } catch (_) { /* 忽略：不支持时仅依赖 resize 事件 */ }
+  }
+
+  // 兼容旧主进程推送：收到 detail-update 后按当前范围重新拉取（防抖）
+  if (window.api && typeof window.api.onDetailUpdate === 'function') {
+    window.api.onDetailUpdate(() => scheduleReload());
+  }
+}
+
+// ─── 初始化 ───
+async function init() {
+  bindEvents();
+  syncRangeButtons();
+  syncSortHeaders();
+  setTab('dashboard');
+  renderEmpty();
+
+  const statusFn = window.api && window.api.newapiStatus;
+  if (typeof statusFn !== 'function') {
+    handleError('NO_NEWAPI');
+    return;
+  }
+
+  let st = null;
+  try {
+    st = await statusFn();
+  } catch (e) {
+    st = { ok: false, code: (e && e.message) || 'FAILED' };
+  }
+  if (!st) {
+    handleError('FAILED');
+    return;
+  }
+  if (st.ok === false) {
+    handleError(st.code || st.error || 'FAILED');
+    return;
+  }
+
+  state.user = st.user || null;
+  const cfg = st.config || {};
+  if (!cfg.hasCreds) {
+    setStatus('未配置 NewAPI 凭证', 'warn');
+    const note = $('footNote');
+    if (note) note.textContent = '未配置 NewAPI 凭证：请到「设置」页填写 NewAPI 服务器地址、管理员账号与密码。';
+    renderEmpty();
+    return;
+  }
+
+  await loadDashboard(state.range);
+  // 若用户在状态请求返回前就切到了日志标签（已在加载中则不重复请求）
+  if (state.tab === 'logs' && !state.logsLoaded && !state.logsLoading) void loadLogs(1);
+}
+
+if (document.readyState === 'loading') {
+  document.addEventListener('DOMContentLoaded', init);
+} else {
+  init();
+}

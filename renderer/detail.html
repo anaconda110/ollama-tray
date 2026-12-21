@@ -3,61 +3,139 @@
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>NewAPI 数据看板</title>
   <link rel="stylesheet" href="detail.css">
 </head>
 <body>
+  <!-- ─── 顶栏：品牌 + 状态 + 刷新 ─── -->
   <header class="topbar">
     <div class="brand">
       <img class="logo" src="../assets/ollama-square.png" alt="">
       <div class="titles">
-        <h1>消耗明细 · 成本（实验性）</h1>
-        <p class="subtitle">可选实验功能：按实际 token 消耗与 5h/周额度变化估算</p>
+        <h1>NewAPI 数据看板</h1>
+        <p class="subtitle">数据来自 NewAPI 看板接口（管理员全局口径，非本人单账号）</p>
       </div>
     </div>
     <div class="actions">
       <span class="status" id="statusBadge"><i class="dot"></i><span id="statusText">加载中…</span></span>
-      <button id="refreshBtn" class="btn">刷新</button>
-      <button id="historyBtn" class="btn btn--ghost">历史文件</button>
+      <button id="refreshBtn" class="btn btn--primary" type="button">刷新</button>
     </div>
   </header>
 
-  <section class="summary" id="summaryCards">
-    <div class="card"><div class="card-label">总 token</div><div class="card-num" id="sumTokens">–</div></div>
-    <div class="card"><div class="card-label">调用次数</div><div class="card-num" id="sumCalls">–</div></div>
-    <div class="card"><div class="card-label">5h 额度已用</div><div class="card-num" id="sum5h">–</div></div>
-    <div class="card"><div class="card-label">周额度已用</div><div class="card-num" id="sumWeek">–</div></div>
-  </section>
+  <!-- ─── 工具条：时间范围 + 标签切换 ─── -->
+  <div class="toolbar">
+    <div class="ranges" role="group" aria-label="时间范围">
+      <button id="rangeToday" class="range-btn" type="button">今日</button>
+      <button id="range7d" class="range-btn active" type="button">7 天</button>
+      <button id="range30d" class="range-btn" type="button">30 天</button>
+    </div>
+    <div class="tabs" role="tablist">
+      <button id="tabDashboard" class="tab active" type="button" role="tab" aria-selected="true">数据看板</button>
+      <button id="tabLogs" class="tab" type="button" role="tab" aria-selected="false">使用日志</button>
+    </div>
+  </div>
 
-  <section class="chart-block">
-    <h2 class="block-title">各模型成本占比</h2>
-    <canvas id="shareChart" width="860" height="220"></canvas>
-  </section>
-
-  <section class="table-block">
-    <h2 class="block-title">按模型明细（点击表头排序）</h2>
-    <div class="table-wrap">
-      <table id="modelTable">
-        <thead>
-          <tr>
-            <th data-key="model">模型</th>
-            <th data-key="calls" class="num">调用</th>
-            <th data-key="prompt" class="num">prompt</th>
-            <th data-key="completion" class="num">completion</th>
-            <th data-key="tokens" class="num">总 token</th>
-            <th data-key="weight" class="num">Level权重</th>
-            <th data-key="relativeCost" class="num">相对成本</th>
-            <th data-key="relativeRatio" class="num">占比</th>
-            <th data-key="shareFiveHour" class="num">5h分摊</th>
-            <th data-key="shareWeekly" class="num">周分摊</th>
-          </tr>
-        </thead>
-        <tbody id="modelRows"></tbody>
-      </table>
+  <!-- ─── 总览卡 ─── -->
+  <section class="summary">
+    <div class="card">
+      <div class="card-label">总 token</div>
+      <div class="card-num" id="sumTokens">–</div>
+    </div>
+    <div class="card">
+      <div class="card-label">请求数</div>
+      <div class="card-num" id="sumRequests">–</div>
+    </div>
+    <div class="card">
+      <div class="card-label">缓存读 token</div>
+      <div class="card-num" id="sumCacheRead">–</div>
+    </div>
+    <div class="card">
+      <div class="card-label">RPM（近 1 分钟）</div>
+      <div class="card-num" id="sumRpm">–</div>
+    </div>
+    <div class="card">
+      <div class="card-label">TPM（近 1 分钟）</div>
+      <div class="card-num" id="sumTpm">–</div>
     </div>
   </section>
 
+  <!-- ─── 面板区 ─── -->
+  <main class="panels">
+    <!-- 数据看板 -->
+    <section id="panelDashboard" class="panel" role="tabpanel">
+      <section class="chart-block">
+        <div class="block-head">
+          <h2 class="block-title">消耗趋势</h2>
+          <span class="block-hint">按所选时间范围聚合</span>
+        </div>
+        <div class="chart-box">
+          <canvas id="trendChart"></canvas>
+        </div>
+        <div class="legend">
+          <span class="legend-item"><i class="legend-bar"></i>柱 = token</span>
+          <span class="legend-item"><i class="legend-line"></i>线 = 请求数</span>
+        </div>
+      </section>
+
+      <section class="table-block">
+        <div class="block-head">
+          <h2 class="block-title">按模型明细</h2>
+          <span class="block-hint">点击表头排序</span>
+        </div>
+        <div class="table-wrap">
+          <table id="modelTable">
+            <thead>
+              <tr>
+                <th data-key="model">模型</th>
+                <th data-key="tokens" class="num">总 token</th>
+                <th data-key="requests" class="num">请求数</th>
+                <th data-key="cacheRead" class="num">缓存读</th>
+                <th data-key="share" class="num">占比</th>
+              </tr>
+            </thead>
+            <tbody id="modelRows"></tbody>
+          </table>
+        </div>
+      </section>
+    </section>
+
+    <!-- 使用日志 -->
+    <section id="panelLogs" class="panel" role="tabpanel" hidden>
+      <section class="table-block table-block--logs">
+        <div class="block-head">
+          <h2 class="block-title">使用日志</h2>
+          <div class="filter">
+            <input id="logFilterModel" type="search" placeholder="按模型过滤，如 sensenova" autocomplete="off" spellcheck="false">
+          </div>
+        </div>
+        <div class="table-wrap">
+          <table id="logTable">
+            <thead>
+              <tr>
+                <th>时间</th>
+                <th>模型</th>
+                <th>令牌</th>
+                <th class="num">prompt</th>
+                <th class="num">completion</th>
+                <th class="num">耗时</th>
+                <th>状态</th>
+                <th>渠道</th>
+              </tr>
+            </thead>
+            <tbody id="logRows"></tbody>
+          </table>
+        </div>
+        <div class="pager">
+          <button id="logPrev" class="btn btn--ghost" type="button">上一页</button>
+          <span id="logPageInfo" class="page-info">第 1 页</span>
+          <button id="logNext" class="btn btn--ghost" type="button">下一页</button>
+        </div>
+      </section>
+    </section>
+  </main>
+
   <footer class="foot">
-    <span id="footNote">实验性估算：实际 token × Ollama Usage Level 权重；5h/周分摊 = 当前额度 × 该模型 token 占比。legacy 套餐额度是窗口百分比口径，估算结果不等于官方账单，仅供参考。</span>
+    <span id="footNote">数据为 NewAPI 看板的全局聚合口径（管理员视角），token 不含缓存读写；RPM / TPM 由 NewAPI 固定按最近 60 秒统计，与所选时间范围无关。</span>
   </footer>
 
   <script src="detail.js"></script>

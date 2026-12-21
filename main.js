@@ -4,7 +4,7 @@ const fs = require('fs');
 const Store = require('electron-store');
 const { fetchQuota, setSecureKey, getApiKey, initStore, setFetchImpl, validateApiKey } = require('./lib/quota');
 const newapi = require('./lib/newapi');
-const { computeCost } = require('./lib/cost');
+const newapiView = require('./lib/newapi-view');
 const historyLib = require('./lib/history');
 
 // 用 Chromium 网络栈替换 Node 全局 fetch：本机 Kaspersky TLS 拦截会让 Node 的 undici
@@ -43,7 +43,7 @@ const store = new Store({
       type: 'number',
       default: 0,
     },
-    /** NewAPI 凭证 + 地址（可选，用于获取按模型消耗明细） */
+    /** NewAPI 凭证 + 地址（可选，用于 NewAPI 数据看板） */
     newapiBaseUrl: { type: 'string', default: '' },
     newapiUsername: { type: 'string', default: '' },
     newapiPassword: { type: 'string', default: '' },
@@ -228,7 +228,7 @@ const I18N = {
     refresh: '立即刷新',
     history: '额度历史',
     historyFile: '打开历史原始文件',
-    detail: '消耗明细（实验性）',
+    detail: 'NewAPI 数据看板',
     settings: '设置 API Key…',
     about: '关于',
     quit: '退出',
@@ -248,7 +248,7 @@ const I18N = {
     refresh: 'Refresh Now',
     history: 'Quota History',
     historyFile: 'Open raw history file',
-    detail: 'Cost Detail (experimental)',
+    detail: 'NewAPI Dashboard',
     settings: 'Set API Key…',
     about: 'About',
     quit: 'Quit',
@@ -340,7 +340,7 @@ function buildTrayMenu() {
     { label: t('history'), click: () => openHistoryWindow() },
     { label: t('historyFile'), click: () => openHistoryFile() },
   ];
-  // 消耗明细属于可选实验功能：仅在配置了 NewAPI 凭证时显示入口
+  // 数据看板属于可选功能：仅在配置了 NewAPI 凭证时显示入口
   if (newapiConfig().hasCreds) {
     items.push({ label: t('detail'), click: () => openDetail() });
   }
@@ -514,73 +514,107 @@ function loadHistoryView(range) {
   return historyLib.buildHistoryView(historyCache.records, r, Date.now());
 }
 
-// ─── 消耗明细（独立详情窗口 + 历史落盘）─────────────────────
-const DETAIL_HISTORY_FILE = () => path.join(app.getPath('userData'), 'cost-detail-history.jsonl');
+// ─── NewAPI 登录会话缓存（按 token 过期时间刷新，遇 401 自动重登一次）──────
+// NewAPI 登录有 429 限流，不能每次刷新都 login，故缓存 token 并共享并发登录。
+// v1.0 的 access_token 默认 15 分钟过期，因此 TTL 取登录响应里的 access_expires_at；
+// 响应没给时按 10 分钟保守兜底，且总在过期前 60 秒就提前刷新。
+const NEWAPI_TOKEN_FALLBACK_TTL_MS = 10 * 60 * 1000;
+const NEWAPI_TOKEN_REFRESH_MARGIN_MS = 60 * 1000;
+let newapiToken = '';
+let newapiTokenExpiresAt = 0;
+let newapiLoginPromise = null;
+
+function resetNewapiSession() {
+  newapiToken = '';
+  newapiTokenExpiresAt = 0;
+}
+
+// 确保已登录（必要时 login）；并发调用共享同一次登录，避免触发限流
+async function ensureNewapiSession(force) {
+  const cfg = newapiConfig();
+  if (!cfg.hasCreds) throw new Error('NO_CONFIG');
+  const fresh = !!newapiToken && Date.now() < newapiTokenExpiresAt - NEWAPI_TOKEN_REFRESH_MARGIN_MS;
+  if (!force && fresh) return newapiToken;
+  if (newapiLoginPromise) return newapiLoginPromise;
+  newapiLoginPromise = (async () => {
+    newapi.setEndpoint(cfg.baseUrl);
+    const r = await newapi.login(cfg.username, cfg.password);
+    // 契约：login 返回 { token, expiresAt }；兼容旧实现直接返回 token 字符串
+    newapiToken = (r && r.token) || (typeof r === 'string' ? r : '');
+    const exp = (r && Number(r.expiresAt)) || 0;
+    newapiTokenExpiresAt = exp > 0 ? exp : Date.now() + NEWAPI_TOKEN_FALLBACK_TTL_MS;
+    return newapiToken;
+  })().finally(() => { newapiLoginPromise = null; });
+  return newapiLoginPromise;
+}
+
+// 鉴权失效判断：NewAPI 返回 401 / 未登录
+function isNewapiAuthError(e) {
+  const msg = String((e && e.message) || e || '');
+  return /401|unauthorized|未登录/i.test(msg);
+}
+
+// 统一请求包装：token 过期（401）时清缓存并重新登录一次再重试
+async function withNewapiSession(fn) {
+  await ensureNewapiSession(false);
+  try {
+    return await fn();
+  } catch (e) {
+    if (!isNewapiAuthError(e)) throw e;
+    resetNewapiSession();
+    await ensureNewapiSession(true);
+    return await fn();
+  }
+}
+
+// ─── NewAPI 数据看板聚合 ────────────────────────────────
+// rangeWindow 计算时间窗口 → 拉全局看板 + 统计 → buildView 归一化
+async function buildDashboardView(range, nowMs) {
+  const at = nowMs || Date.now();
+  const win = newapiView.rangeWindow(range, at);
+  const rows = await withNewapiSession(() =>
+    newapi.fetchDashboard({ startMs: win.startMs, endMs: win.endMs, interval: win.interval })
+  );
+  let stat = null;
+  try {
+    stat = await withNewapiSession(() =>
+      newapi.fetchLogStat({ startMs: win.startMs, endMs: win.endMs })
+    );
+  } catch (e) {
+    // stat 仅用于 rpm/tpm 总览，失败不阻断看板
+    log(`newapi stat failed: ${e && e.message || e}`);
+  }
+  return newapiView.buildView({
+    rows: Array.isArray(rows) ? rows : [],
+    range: win.range,
+    startMs: win.startMs,
+    endMs: win.endMs,
+    interval: win.interval,
+    stat,
+    nowMs: at,
+  });
+}
+
+// 看板 IPC 共用：成功返回 { ok, view }，失败返回 { ok:false, code }
+async function dashboardResult(range) {
+  try {
+    const view = await buildDashboardView(range, Date.now());
+    return { ok: true, view };
+  } catch (e) {
+    const code = (e && e.message) || 'FAILED';
+    log(`newapi dashboard failed (${range}): ${code}`);
+    return { ok: false, code };
+  }
+}
+
+// ─── 数据看板窗口 ──────────────────────────────────────
 let detailWindow = null;
 
-// 把 NewAPI 明细 + 成本分摊写入历史（JSONL，供详情页趋势图用）
-function appendDetailHistory(cost, logs, usageSnapshot) {
-  try {
-    const rec = {
-      ts: Date.now(),
-      iso: new Date().toISOString(),
-      summary: cost.total,
-      usage: {
-        fiveHour: usageSnapshot?.five_hour?.used_pct ?? null,
-        weekly: usageSnapshot?.weekly?.used_pct ?? null,
-      },
-      models: cost.models.map((m) => ({
-        model: m.model, calls: m.calls, tokens: m.tokens, weight: m.weight,
-        relativeRatio: m.relativeRatio, shareFiveHour: m.shareFiveHour, shareWeekly: m.shareWeekly,
-      })),
-    };
-    fs.appendFileSync(DETAIL_HISTORY_FILE(), JSON.stringify(rec) + '\n', 'utf8');
-  } catch (e) { log(`appendDetailHistory failed: ${e}`); }
-}
-
-// 聚合 NewAPI 明细 + 成本（供详情页与落盘共用）
-async function collectCostDetail() {
-  const cfg = newapiConfig();
-  if (!cfg.hasCreds) throw new Error('NO_NEWAPI');
-  newapi.setEndpoint(cfg.baseUrl);
-  await newapi.login(cfg.username, cfg.password);
-  const logs = await newapi.fetchCallLogs({ pageSize: 200, maxPages: 10 });
-  const agg = newapi.aggregateByModel(logs);
-  // 当前窗口消耗（含锚点 reset_at，用于跨重置 wrap-around）+ 上次采样
-  const usageNow = {
-    five_hour: currentQuota?.five_hour,
-    weekly: currentQuota?.weekly,
-  };
-  const usagePrev = store.get('lastQuotaSnapshot');
-  const cost = computeCost(agg, usageNow, usagePrev);
-  return { cost, logs, agg };
-}
-
-let detailRefreshing = null;
-async function refreshDetail(force) {
-  if (detailRefreshing) return detailRefreshing;
-  detailRefreshing = (async () => {
-    try {
-      const d = await collectCostDetail();
-      if (!d) return { ok: false, code: 'NO_CONFIG' };
-      appendDetailHistory(d.cost, d.logs, currentQuota);
-      if (detailWindow && !detailWindow.isDestroyed()) {
-        detailWindow.webContents.send('detail-update', d.cost, d.logs);
-      }
-      return { ok: true, cost: d.cost };
-    } catch (e) {
-      log(`detail refresh failed: ${e && e.message || e}`);
-      return { ok: false, code: (e && e.message) || 'FAILED' };
-    }
-  })().finally(() => { detailRefreshing = null; });
-  return detailRefreshing;
-}
-
 function openDetail() {
-  if (detailWindow) { detailWindow.show(); detailWindow.focus(); void refreshDetail(true); return; }
+  if (detailWindow) { detailWindow.show(); detailWindow.focus(); return; }
   detailWindow = new BrowserWindow({
-    width: 900,
-    height: 640,
+    width: 1000,
+    height: 780,
     resizable: true,
     minimizable: true,
     maximizable: true,
@@ -590,7 +624,7 @@ function openDetail() {
   detailWindow.loadFile(path.join(__dirname, 'renderer', 'detail.html'));
   detailWindow.once('ready-to-show', () => {
     detailWindow.show();
-    // 初始数据由 detail.js 的 detailRefresh() 拉取，避免这里再触发一次重复请求
+    // 初始数据由 detail.js 通过 newapiDashboard() 拉取，避免这里重复请求
   });
   detailWindow.on('closed', () => { detailWindow = null; });
 }
@@ -718,11 +752,12 @@ ipcMain.handle('settings:openKeysPage', async () => {
 });
 ipcMain.handle('app:getLang', () => getLang());
 
-// ─── NewAPI 凭证 + 消耗明细 IPC ───────────────────────────
+// ─── NewAPI 凭证 + 数据看板 IPC ───────────────────────────
 ipcMain.handle('newapi:saveConfig', async (_e, { baseUrl, username, password }) => {
   store.set('newapiBaseUrl', String(baseUrl || '').trim());
   store.set('newapiUsername', String(username || '').trim());
   setNewapiPassword(String(password || ''));
+  resetNewapiSession(); // 凭证变更：丢弃旧 token
   buildTrayMenu();
   return { ok: true, config: newapiConfig() };
 });
@@ -730,20 +765,54 @@ ipcMain.handle('newapi:clearConfig', async () => {
   store.set('newapiBaseUrl', '');
   store.set('newapiUsername', '');
   store.set('newapiPassword', '');
+  resetNewapiSession();
   buildTrayMenu();
   return { ok: true, config: newapiConfig() };
 });
 ipcMain.handle('newapi:config', async () => ({ config: newapiConfig() }));
+
+// 登录态 + 当前用户信息
+ipcMain.handle('newapi:status', async () => {
+  const cfg = newapiConfig();
+  const config = { hasCreds: cfg.hasCreds, baseUrl: cfg.baseUrl, username: cfg.username };
+  if (!cfg.hasCreds) return { ok: false, config, user: null, error: 'NO_CONFIG' };
+  try {
+    const user = await withNewapiSession(() => newapi.fetchSelf());
+    return { ok: true, config, user };
+  } catch (e) {
+    const code = (e && e.message) || 'FAILED';
+    log(`newapi status failed: ${code}`);
+    return { ok: false, config, user: null, error: code };
+  }
+});
+
+// 数据看板：时间窗口 → 全局聚合行 + stat → view
+ipcMain.handle('newapi:dashboard', async (_e, range) => dashboardResult(range));
+
+// 使用日志：分页
+ipcMain.handle('newapi:logs', async (_e, opts) => {
+  const { range, page, pageSize } = opts || {};
+  try {
+    const win = newapiView.rangeWindow(range, Date.now());
+    const result = await withNewapiSession(() => newapi.fetchLogs({
+      startMs: win.startMs,
+      endMs: win.endMs,
+      page: Math.max(1, Math.round(Number(page) || 1)),
+      pageSize: Math.min(200, Math.max(1, Math.round(Number(pageSize) || 50))),
+    }));
+    return { ok: true, result };
+  } catch (e) {
+    const code = (e && e.message) || 'FAILED';
+    log(`newapi logs failed: ${code}`);
+    return { ok: false, code };
+  }
+});
+
 ipcMain.handle('history:open', async () => { openHistoryWindow(); return { ok: true }; });
 ipcMain.handle('history:load', async (_e, range) => loadHistoryView(range));
-ipcMain.handle('detail:refresh', async () => refreshDetail(true));
+// 兼容旧渲染层：detail:refresh 返回默认 7d 看板视图
+ipcMain.handle('detail:refresh', async () => dashboardResult('7d'));
 ipcMain.handle('detail:open', async () => { openDetail(); return { ok: true }; });
-ipcMain.handle('detail:openHistory', async () => {
-  const f = DETAIL_HISTORY_FILE();
-  if (!fs.existsSync(f)) fs.writeFileSync(f, '', 'utf8');
-  shell.openPath(f);
-  return { ok: true };
-});
 
 // ─── 生命周期 ──────────────────────────────────────────
 // 单实例锁：避免重复打开多个托盘图标
@@ -760,11 +829,6 @@ if (!gotLock) {
     createPopupWindow();
     refreshQuota();
     scheduleRefreshTimer();
-    // 消耗明细后台定时抓取（若配置了 NewAPI）：独立慢速周期（5 分钟）
-    setInterval(() => {
-      const cfg = newapiConfig();
-      if (cfg.hasCreds) void refreshDetail(false);
-    }, 5 * 60 * 1000);
   });
 }
 
