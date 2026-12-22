@@ -60,8 +60,17 @@ const DT = window.DetailTabs || {
   planTick: (t, loaded) => ({ reloadDashboard: t !== 'quota', reloadLogs: t === 'logs' && !!loaded, syncQuota: t === 'quota' }),
 };
 
-// 托盘「详情」打开时携带的初始标签；preload 会在订阅时回放已到达的值
-let initialTab = 'dashboard';
+// 托盘「详情」打开时携带的初始标签：
+//   URL 查询参数（新窗口，不依赖 IPC 时序）+ IPC 推送（窗口已存在时切换）
+let initialTab = DT.normalizeTab((() => {
+  try {
+    return new URLSearchParams(window.location.search).get('tab') || '';
+  } catch (_) {
+    return '';
+  }
+})());
+// 用户在启动完成前手动点过标签：此时不要再被初始标签覆盖
+let tabTouched = false;
 
 // ─── 状态徽章 ───
 function setStatus(text, kind) {
@@ -1075,6 +1084,7 @@ function onTabKeydown(e) {
   else if (e.key === 'End') target = order[order.length - 1];
   if (!target) return;
   e.preventDefault();
+  tabTouched = true;
   setTab(target);
   const btn = { dashboard: $('tabDashboard'), logs: $('tabLogs'), quota: $('tabQuota') }[target];
   if (btn) btn.focus();
@@ -1087,6 +1097,7 @@ function onWindowKeydown(e) {
   const order = ['dashboard', 'logs', 'quota'];
   const i = Math.max(0, order.indexOf(state.tab));
   const step = e.shiftKey ? -1 : 1;
+  tabTouched = true;
   setTab(order[(i + step + order.length) % order.length]);
 }
 
@@ -1179,9 +1190,9 @@ function bindEvents() {
   const tDash = $('tabDashboard');
   const tLogs = $('tabLogs');
   const tQuota = $('tabQuota');
-  if (tDash) tDash.addEventListener('click', () => setTab('dashboard'));
-  if (tLogs) tLogs.addEventListener('click', () => setTab('logs'));
-  if (tQuota) tQuota.addEventListener('click', () => setTab('quota'));
+  if (tDash) tDash.addEventListener('click', () => { tabTouched = true; setTab('dashboard'); });
+  if (tLogs) tLogs.addEventListener('click', () => { tabTouched = true; setTab('logs'); });
+  if (tQuota) tQuota.addEventListener('click', () => { tabTouched = true; setTab('quota'); });
   const tablist = $('detailTabs');
   if (tablist) tablist.addEventListener('keydown', onTabKeydown);
   window.addEventListener('keydown', onWindowKeydown);
@@ -1268,6 +1279,8 @@ function bindEvents() {
 // 收尾：标记已启动；若停在额度标签，补渲染一次（拿到 NewAPI 钱包行）或补拉额度
 function finishBoot() {
   state.booted = true;
+  // 启动期间到达的初始标签（IPC 晚于首次 setTab）在这里补应用
+  if (!tabTouched && initialTab !== state.tab) setTab(initialTab);
   if (state.tab === 'quota') {
     if (state.quota) renderQuota(state.quota);
     else void syncQuota();
