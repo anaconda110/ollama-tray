@@ -7,6 +7,7 @@ const newapi = require('./lib/newapi');
 const newapiView = require('./lib/newapi-view');
 const historyLib = require('./lib/history');
 const detailTab = require('./lib/detail-tab');
+const { writeBatch, writeIfChanged, buildSnapshot } = require('./lib/store-batch');
 
 // 用 Chromium 网络栈替换 Node 全局 fetch：本机 Kaspersky TLS 拦截会让 Node 的 undici
 // fetch 对 api.ollama.com 间歇性抛 SELF_SIGNED_CERT_IN_CHAIN；net.fetch 走系统信任链，
@@ -51,7 +52,7 @@ const store = new Store({
     /** NewAPI 会话刷新令牌（safeStorage 加密后存 base64），用于续期而不新建会话 */
     newapiRefreshToken: { type: 'string', default: '' },
     newapiSessionSid: { type: 'string', default: '' },
-    /** 上次 Ollama usage 采样（用于计算 5h/周额度变化与成本分摊） */
+    /** 上次 Ollama usage 采样（用于计算 5h/周额度变化与成本分摊）；仅内容变化时落盘，ts = 该次变化时间 */
     lastQuotaSnapshot: { type: 'object', default: {} },
     /** 额度告警状态（按周窗口 reset_at 去重，避免重复弹通知） */
     alertState: { type: 'object', default: {} },
@@ -154,6 +155,8 @@ function nextMondayUtcReset(nowMs = Date.now()) {
   return anchor;
 }
 
+// 只计算并返回锚点，不落盘：调用方（refreshQuota）把锚点与 usage 快照
+// 一起交给 writeBatch，比较后合并成最多一次 electron-store 全量写。
 function applyFixedResetAnchor(quota) {
   const now = Date.now();
   const sPct = quota.five_hour.used_pct;
@@ -170,14 +173,12 @@ function applyFixedResetAnchor(quota) {
   const sessionReset = lastSessionPct !== null && sPct < lastSessionPct * 0.5;
   if (sApiReset > 0) {
     sAnchor = sApiReset;
-    store.set('sessionAnchorMs', sAnchor);
   } else {
     if (!sAnchor || sAnchor <= now || sessionReset) {
       let base = sAnchor && (now - sAnchor) <= 7 * 24 * 3_600_000 ? sAnchor : SESSION_ANCHOR_SEED;
       let ref = base;
       while (ref <= now) ref += FIVE_H;
       sAnchor = ref;
-      store.set('sessionAnchorMs', sAnchor);
     }
   }
   lastSessionPct = sPct;
@@ -187,15 +188,15 @@ function applyFixedResetAnchor(quota) {
   const weeklyReset = lastWeeklyPct !== null && wPct < lastWeeklyPct * 0.5;
   if (wApiReset > 0) {
     wAnchor = wApiReset;
-    store.set('weeklyAnchorMs', wAnchor);
   } else if (!wAnchor || wAnchor <= now || weeklyReset) {
     wAnchor = nextMondayUtcReset();
-    store.set('weeklyAnchorMs', wAnchor);
   }
   lastWeeklyPct = wPct;
 
   quota.five_hour.reset_at = new Date(sAnchor).toISOString();
   quota.weekly.reset_at = new Date(wAnchor).toISOString();
+
+  return { sessionAnchorMs: sAnchor, weeklyAnchorMs: wAnchor };
 }
 
 // ─── 配额历史日志（JSONL 追加）─────────────────────────
@@ -753,13 +754,11 @@ function refreshQuota(force) {
       failCount = 0;
       nextRetryAt = 0;
       lastError = null;
-      applyFixedResetAnchor(currentQuota);
-      // 记录 usage 快照（供成本 Δ 计算）；带 ts
-      store.set('lastQuotaSnapshot', {
-        five_hour: currentQuota.five_hour,
-        weekly: currentQuota.weekly,
-        ts: Date.now(),
-      });
+      // 锚点 + usage 快照：比较后写、合并成一次全量写（都没变化时 0 次落盘）
+      const updates = applyFixedResetAnchor(currentQuota);
+      const snapshot = buildSnapshot(store, currentQuota, Date.now());
+      if (snapshot) updates.lastQuotaSnapshot = snapshot;
+      writeBatch(store, updates);
       updateTrayIcon(currentQuota);
       appendHistory(currentQuota);
       maybeNotifyQuota(currentQuota);
@@ -824,7 +823,7 @@ ipcMain.handle('settings:clearKey', async () => {
   lastError = 'NO_KEY';
   failCount = 0;
   nextRetryAt = 0;
-  store.set('lastQuotaSnapshot', {});
+  writeIfChanged(store, 'lastQuotaSnapshot', {});
   updateTrayIcon(null, 'NO_KEY');
   if (popupWindow && isPopupVisible) {
     popupWindow.webContents.send('quota-error', 'NO_KEY', getLang());
