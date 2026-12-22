@@ -722,7 +722,8 @@ function openDetail(tab) {
     webPreferences: { preload: path.join(__dirname, 'preload.js'), contextIsolation: true },
     icon: nativeImage.createFromPath(path.join(__dirname, 'assets', 'ollama-icon.png')),
   });
-  detailWindow.loadFile(path.join(__dirname, 'renderer', 'detail.html'));
+  // 初始标签同时走 URL 查询参数（渲染层读取，不依赖 IPC 时序）与 did-finish-load 推送
+  detailWindow.loadFile(path.join(__dirname, 'renderer', 'detail.html'), { query: { tab: target } });
   // 页面加载完再推初始标签，避免渲染层还没订阅；preload 会缓存并在订阅时回放
   detailWindow.webContents.on('did-finish-load', () => {
     broadcastDetailQuota('detail-init-tab', target);

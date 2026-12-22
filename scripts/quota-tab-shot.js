@@ -90,7 +90,8 @@ function createDetailWindow(initialTab) {
     backgroundColor: '#f7f4f2',
     webPreferences: { preload: path.join(ROOT, 'preload.js'), contextIsolation: true },
   });
-  win.loadFile(path.join(ROOT, 'renderer', 'detail.html'));
+  // 与 main.js 一致：初始标签走 URL 查询参数，避免依赖 IPC 时序
+  win.loadFile(path.join(ROOT, 'renderer', 'detail.html'), { query: { tab: initialTab } });
   win.webContents.on('did-finish-load', () => {
     if (!win.isDestroyed()) win.webContents.send('detail-init-tab', initialTab);
   });
