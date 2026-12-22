@@ -57,7 +57,7 @@ body {
 .bar-pct { font-size: 14px; font-weight: 600; color: #8a7e7e; }
 .bar-pct.warn { color: #ff9f1c; }
 .bar-track { position: relative; height: 10px; border-radius: 999px; background: #f0eae8; overflow: hidden; }
-.bar-fill { position: relative; height: 100%; border-radius: 999px; transition: width 0.7s cubic-bezier(0.2, 0.8, 0.2, 1); }
+.bar-fill { position: relative; width: 0%; height: 100%; border-radius: 999px; transition: width 0.7s cubic-bezier(0.2, 0.8, 0.2, 1); }
 .bar-track--pink .bar-fill { background: linear-gradient(90deg, #ff5e8a 0%, #ff8fb1 100%); }
 .bar-track--orange .bar-fill { background: linear-gradient(90deg, #ff9f1c 0%, #ffb84d 100%); }
 .bar-fill::after { content: ''; position: absolute; right: -2px; top: 50%; transform: translateY(-50%); width: 6px; height: 6px; border-radius: 50%; background: inherit; filter: brightness(1.1); opacity: 0; transition: opacity 0.3s; }

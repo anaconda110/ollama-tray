@@ -2,6 +2,7 @@
 <html lang="zh-CN">
 <head>
   <meta charset="UTF-8">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <link rel="stylesheet" href="settings.css">
 </head>
@@ -31,8 +32,8 @@
       <div id="statusMsg" class="status-msg"></div>
     </section>
 
-    <section class="form" style="margin-top:16px; border-top:1px solid #f0eae8; padding-top:16px;">
-      <label data-i18n="prefsTitle" style="font-weight:600; display:block; margin-bottom:8px;">刷新设置</label>
+    <section class="form form--section">
+      <label data-i18n="prefsTitle" class="form-title">刷新设置</label>
       <label for="refreshIntervalInput" data-i18n="refreshInterval">自动刷新间隔（秒，最小 10）</label>
       <input id="refreshIntervalInput" type="number" min="10" step="1" value="60">
       <label for="popupStaleInput" data-i18n="popupStale">弹窗打开时超过多久自动刷新（秒，最小 5）</label>
@@ -42,10 +43,10 @@
       </div>
     </section>
 
-    <section class="form" style="margin-top:16px; border-top:1px solid #f0eae8; padding-top:16px;">
-      <label data-i18n="newapiTitle" style="font-weight:600; display:block; margin-bottom:8px;">NewAPI 数据看板（可选 · 实验性）</label>
+    <section class="form form--section">
+      <label data-i18n="newapiTitle" class="form-title">NewAPI 数据看板（可选 · 实验性）</label>
       <label for="newapiUrlInput" data-i18n="newapiUrl">NewAPI 地址</label>
-      <input id="newapiUrlInput" type="text" placeholder="http://192.168.6.229:3000" spellcheck="false" autocomplete="off">
+      <input id="newapiUrlInput" type="text" placeholder="https://newapi.example.com" spellcheck="false" autocomplete="off">
       <label for="newapiUserInput" data-i18n="newapiUser">管理员账号</label>
       <input id="newapiUserInput" type="text" placeholder="root" spellcheck="false" autocomplete="off">
       <label for="newapiPassInput" data-i18n="newapiPass">管理员密码</label>

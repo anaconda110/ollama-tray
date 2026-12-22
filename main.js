@@ -1,4 +1,4 @@
-const { app, BrowserWindow, Tray, Menu, ipcMain, screen, nativeImage, safeStorage, shell, net, Notification } = require('electron');
+const { app, BrowserWindow, Tray, Menu, ipcMain, screen, nativeImage, safeStorage, shell, net, Notification, dialog } = require('electron');
 const path = require('path');
 const fs = require('fs');
 const Store = require('electron-store');
@@ -11,6 +11,7 @@ const detailTab = require('./lib/detail-tab');
 const { writeBatch, writeIfChanged, buildSnapshot } = require('./lib/store-batch');
 const { createTrayIcons, trayVariantFor } = require('./lib/tray-icon');
 const { isWindowAlive, ensureUsableWindow, safeSend } = require('./lib/popup-guard');
+const secretStore = require('./lib/secret-store');
 
 // 用 Chromium 网络栈替换 Node 全局 fetch：本机 Kaspersky TLS 拦截会让 Node 的 undici
 // fetch 对 api.ollama.com 间歇性抛 SELF_SIGNED_CERT_IN_CHAIN；net.fetch 走系统信任链，
@@ -52,6 +53,8 @@ const store = new Store({
     newapiBaseUrl: { type: 'string', default: '' },
     newapiUsername: { type: 'string', default: '' },
     newapiPassword: { type: 'string', default: '' },
+    /** 用户已显式确认可以使用明文 http 的 NewAPI origin（P13）；换地址会重新确认 */
+    newapiInsecureOrigin: { type: 'string', default: '' },
     /** NewAPI 会话刷新令牌（safeStorage 加密后存 base64），用于续期而不新建会话 */
     newapiRefreshToken: { type: 'string', default: '' },
     newapiSessionSid: { type: 'string', default: '' },
@@ -67,34 +70,44 @@ const store = new Store({
 initStore(store, safeStorage);
 loadNewapiSession();
 
-// ─── NewAPI 密码安全存取（同 API Key：safeStorage 加密）────────────────
+// ─── NewAPI 密码安全存取（P14：safeStorage 不可用时拒绝明文落盘）──────────
+// 保存（用户主动）遇到 NO_SAFE_STORAGE 会抛错，由 IPC 转成 { ok:false }；
+// refresh token 是后台续期副产品，不能因此中断会话，只告警并留在内存。
+let safeStorageWarned = false;
+function warnSafeStorageUnavailable(context) {
+  log(`safeStorage unavailable: refusing to persist ${context} in plaintext`);
+  if (safeStorageWarned) return;
+  safeStorageWarned = true;
+  const zh = getLang() === 'zh';
+  showNotification(
+    zh ? '凭据未写入磁盘' : 'Credential not saved',
+    zh
+      ? '本机安全存储（safeStorage）不可用，已拒绝以明文保存 NewAPI 凭据；本次会话仅在内存中有效。'
+      : 'OS secure storage (safeStorage) is unavailable. NewAPI credentials were not written to disk in plaintext and only live in memory for this session.'
+  );
+}
 function setNewapiPassword(raw) {
-  if (!raw || !safeStorage || !safeStorage.isEncryptionAvailable()) {
-    store.set('newapiPassword', raw || '');
-    return;
-  }
-  store.set('newapiPassword', safeStorage.encryptString(raw).toString('base64'));
+  secretStore.setSecret(store, safeStorage, 'newapiPassword', raw);
 }
 function getNewapiPassword() {
-  const raw = store.get('newapiPassword') || '';
-  if (!raw) return '';
-  if (!safeStorage || !safeStorage.isEncryptionAvailable()) return raw;
-  try { return safeStorage.decryptString(Buffer.from(raw, 'base64')); } catch { return ''; }
+  return secretStore.getSecret(store, safeStorage, 'newapiPassword').value;
 }
 
 // ─── NewAPI refresh token 安全存取 + 跨启动会话恢复 ─────────────────────
 function setNewapiRefreshToken(raw) {
-  if (!raw || !safeStorage || !safeStorage.isEncryptionAvailable()) {
-    store.set('newapiRefreshToken', raw || '');
-    return;
+  try {
+    secretStore.setSecret(store, safeStorage, 'newapiRefreshToken', raw);
+    return true;
+  } catch (e) {
+    if (e && e.code === secretStore.NO_SAFE_STORAGE) {
+      warnSafeStorageUnavailable('NewAPI refresh token');
+      return false;
+    }
+    throw e;
   }
-  store.set('newapiRefreshToken', safeStorage.encryptString(raw).toString('base64'));
 }
 function getNewapiRefreshToken() {
-  const raw = store.get('newapiRefreshToken') || '';
-  if (!raw) return '';
-  if (!safeStorage || !safeStorage.isEncryptionAvailable()) return raw;
-  try { return safeStorage.decryptString(Buffer.from(raw, 'base64')); } catch { return ''; }
+  return secretStore.getSecret(store, safeStorage, 'newapiRefreshToken').value;
 }
 // 启动时把持久化的 refresh token 还给数据层，后续用 refresh 续期而不是重新登录
 function loadNewapiSession() {
@@ -111,12 +124,18 @@ function persistNewapiSession() {
   newapiToken = newapi.getAccessToken() || newapiToken;
   newapiTokenExpiresAt = newapi.getAccessExpiresAt() || newapiTokenExpiresAt;
 }
-const newapiConfig = () => ({
-  baseUrl: store.get('newapiBaseUrl') || '',
-  username: store.get('newapiUsername') || '',
-  password: getNewapiPassword(),
-  hasCreds: !!(store.get('newapiBaseUrl') && store.get('newapiUsername') && getNewapiPassword()),
-});
+const newapiConfig = () => {
+  const baseUrl = store.get('newapiBaseUrl') || '';
+  const ep = newapi.inspectEndpoint(baseUrl);
+  const confirmedOrigin = store.get('newapiInsecureOrigin') || '';
+  return {
+    baseUrl,
+    username: store.get('newapiUsername') || '',
+    password: getNewapiPassword(),
+    allowInsecure: !!(ep.ok && ep.insecure && confirmedOrigin === ep.origin),
+    hasCreds: !!(baseUrl && store.get('newapiUsername') && getNewapiPassword()),
+  };
+};
 
 let tray = null;
 let popupWindow = null;
@@ -618,7 +637,7 @@ async function ensureNewapiSession(force) {
   if (!force && fresh) return newapiToken;
   if (newapiLoginPromise) return newapiLoginPromise;
   newapiLoginPromise = (async () => {
-    newapi.setEndpoint(cfg.baseUrl);
+    newapi.setEndpoint(cfg.baseUrl, { allowInsecure: cfg.allowInsecure });
     if (newapi.getSession().refreshToken) {
       try {
         await newapi.refresh();
@@ -862,12 +881,80 @@ ipcMain.handle('settings:openKeysPage', async () => {
 ipcMain.handle('app:getLang', () => getLang());
 
 // ─── NewAPI 凭证 + 数据看板 IPC ───────────────────────────
-ipcMain.handle('newapi:saveConfig', async (_e, { baseUrl, username, password }) => {
+// 窗口可能已销毁：没有 parent 时退回无父窗口的对话框
+function showMessageBox(win, options) {
+  return win ? dialog.showMessageBox(win, options) : dialog.showMessageBox(options);
+}
+
+// 明文 http 首次保存需要用户显式确认（P13）：确认的 origin 存进 newapiInsecureOrigin，同源后续不再弹。
+// 渲染层无法自行放行：确认只能来自这个原生对话框。
+async function confirmInsecureEndpoint(win, url) {
+  const zh = getLang() === 'zh';
+  const { response } = await showMessageBox(win, {
+    type: 'warning',
+    buttons: zh ? ['取消', '仍要使用明文 http'] : ['Cancel', 'Use plaintext http'],
+    defaultId: 0,
+    cancelId: 0,
+    noLink: true,
+    title: zh ? 'NewAPI 地址不是 https' : 'NewAPI URL is not https',
+    message: zh ? `将以明文 http 连接 ${url}` : `Connecting to ${url} over plaintext http`,
+    detail: zh
+      ? '管理员账号和密码会以明文经过网络，同网段的任何人都可能截获。建议先给 NewAPI 配置 https 再保存。'
+      : 'The admin username and password will travel unencrypted; anyone on the same network can capture them. Configure https for NewAPI first if possible.',
+  });
+  return response === 1;
+}
+
+// 保存被拒时用原生对话框告知原因（渲染层只显示通用的 Failed）
+async function showNewapiSaveError(win, detail) {
+  const zh = getLang() === 'zh';
+  await showMessageBox(win, {
+    type: 'error',
+    buttons: [zh ? '知道了' : 'OK'],
+    defaultId: 0,
+    noLink: true,
+    title: zh ? 'NewAPI 配置未保存' : 'NewAPI config not saved',
+    message: zh ? '配置未保存' : 'Configuration was not saved',
+    detail,
+  });
+}
+
+ipcMain.handle('newapi:saveConfig', async (e, { baseUrl, username, password } = {}) => {
+  const win = BrowserWindow.fromWebContents(e.sender) || undefined;
+  const ep = newapi.inspectEndpoint(baseUrl);
+  if (!ep.ok) {
+    await showNewapiSaveError(win, ep.reason);
+    return { ok: false, error: ep.code, message: ep.reason };
+  }
+  const pwd = String(password || '');
+  // P14：safeStorage 不可用时拒绝把管理员密码写成明文
+  if (pwd && !secretStore.isEncryptionAvailable(safeStorage)) {
+    warnSafeStorageUnavailable('NewAPI password');
+    const detail = getLang() === 'zh'
+      ? '本机安全存储（safeStorage）不可用（Linux 上通常是缺少 keyring）。为免管理员密码明文落盘，本次配置未保存。请先安装/启用系统密钥环后重试。'
+      : 'OS secure storage (safeStorage) is unavailable (usually a missing keyring on Linux). The config was not saved to avoid writing the admin password in plaintext. Install/enable a system keyring and retry.';
+    await showNewapiSaveError(win, detail);
+    return {
+      ok: false,
+      error: secretStore.NO_SAFE_STORAGE,
+      message: '本机安全存储（safeStorage）不可用，拒绝以明文保存 NewAPI 密码',
+    };
+  }
+  // P13：http 需要用户显式确认；同一 origin 确认过一次后不再重复弹窗
+  const confirmedOrigin = store.get('newapiInsecureOrigin') || '';
+  let insecureConfirmed = !ep.insecure || confirmedOrigin === ep.origin;
+  if (ep.insecure && !insecureConfirmed) {
+    insecureConfirmed = await confirmInsecureEndpoint(win, ep.url);
+    if (!insecureConfirmed) {
+      return { ok: false, error: 'INSECURE_ENDPOINT', requiresConfirmation: true };
+    }
+  }
   // 凭证变更前先吊销本应用旧会话，主动释放服务端会话名额（失败不影响保存）
   try { await newapi.logout(); } catch { /* 忽略：旧会话可能已失效 */ }
-  store.set('newapiBaseUrl', String(baseUrl || '').trim());
+  store.set('newapiInsecureOrigin', ep.insecure && insecureConfirmed ? ep.origin : '');
+  store.set('newapiBaseUrl', ep.url);
   store.set('newapiUsername', String(username || '').trim());
-  setNewapiPassword(String(password || ''));
+  setNewapiPassword(pwd);
   dropNewapiSession(); // 凭证变更：丢弃旧 token 与 refresh token
   buildTrayMenu();
   return { ok: true, config: newapiConfig() };
@@ -877,6 +964,7 @@ ipcMain.handle('newapi:clearConfig', async () => {
   store.set('newapiBaseUrl', '');
   store.set('newapiUsername', '');
   store.set('newapiPassword', '');
+  store.set('newapiInsecureOrigin', '');
   dropNewapiSession();
   buildTrayMenu();
   return { ok: true, config: newapiConfig() };

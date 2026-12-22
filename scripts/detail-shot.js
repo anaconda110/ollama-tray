@@ -38,7 +38,10 @@ let sessionReady = false;
 // 只续期既有会话，不新建：refresh 轮换后的 token 写回配置，供下次复用
 async function ensureSession() {
   if (sessionReady) return;
-  newapi.setEndpoint(cfg.baseUrl);
+  const ep = newapi.inspectEndpoint(cfg.baseUrl);
+  newapi.setEndpoint(cfg.baseUrl, {
+    allowInsecure: ep.ok && ep.insecure && ep.origin === (store.get('newapiInsecureOrigin') || ''),
+  });
   await newapi.refresh();
   const s = newapi.getSession();
   store.set('newapiRefreshToken', encrypt(s.refreshToken || ''));
