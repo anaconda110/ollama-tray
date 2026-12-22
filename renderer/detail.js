@@ -1282,6 +1282,8 @@ function finishBoot() {
   // 启动期间到达的初始标签（IPC 晚于首次 setTab）在这里补应用
   if (!tabTouched && initialTab !== state.tab) setTab(initialTab);
   if (state.tab === 'quota') {
+    // 启动期间 handleError 可能改写页脚（NewAPI 故障时），额度标签下要改回额度口径
+    updateQuotaFootNote();
     if (state.quota) renderQuota(state.quota);
     else void syncQuota();
   }
