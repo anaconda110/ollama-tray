@@ -401,6 +401,68 @@ function run() {
         '登录 429 抛出限流错误'
       );
 
+      // ─── 请求超时：AbortController 中断挂起的 fetch -> code=TIMEOUT ───
+      // 默认 15 s（与 lib/quota.js 一致）；测试里缩短到 30 ms，避免拖慢 npm test
+      assert.strictEqual(newapi.getRequestTimeoutMs(), 15_000, '默认超时 15 s');
+      newapi.setRequestTimeoutMs(30);
+      assert.strictEqual(newapi.getRequestTimeoutMs(), 30);
+
+      let seenSignal = null;
+      global.fetch = (url, options) => {
+        seenSignal = options.signal;
+        // 模拟 DNS 黑洞/服务端挂起：永不 resolve，只在被 abort 时 reject
+        return new Promise((resolve, reject) => {
+          options.signal.addEventListener('abort', () => {
+            const err = new Error('This operation was aborted');
+            err.name = 'AbortError';
+            reject(err);
+          }, { once: true });
+        });
+      };
+
+      const t0 = Date.now();
+      await assert.rejects(
+        () => newapi.login('u', 'p'),
+        (e) => e.code === 'TIMEOUT'
+          && /TIMEOUT/.test(e.message)
+          && e.path === '/api/user/login'
+          && e.status === 0,
+        '挂起的请求在超时后抛 code=TIMEOUT'
+      );
+      const waited = Date.now() - t0;
+      assert.ok(waited >= 25 && waited < 2000, `超时应约 30 ms 后触发，实际 ${waited} ms`);
+      assert.ok(seenSignal && typeof seenSignal.aborted === 'boolean', 'fetch 收到 AbortSignal');
+      assert.strictEqual(seenSignal.aborted, true, '超时后 signal 处于 aborted 状态');
+
+      // 非超时的网络错误保持原样：不带 TIMEOUT，进入「网络请求失败」分支
+      global.fetch = async () => { throw new Error('connect ECONNREFUSED 10.0.0.5:3000'); };
+      await assert.rejects(
+        () => newapi.login('u', 'p'),
+        (e) => e.code === ''
+          && !/TIMEOUT/.test(e.message)
+          && /网络请求失败/.test(e.message)
+          && /ECONNREFUSED/.test(e.message)
+          && e.path === '/api/user/login',
+        '普通网络错误不被误判为超时'
+      );
+
+      // 成功路径立即 clearTimeout：不等满超时就结束（否则 npm test 会被挂起的定时器拖住）
+      global.fetch = async () => ({
+        ok: true,
+        status: 200,
+        json: async () => ({ success: true, data: { access_token: 'tk-timeout' } }),
+      });
+      const fast = await newapi.login('u', 'p');
+      assert.strictEqual(fast.token, 'tk-timeout');
+
+      // 非法超时值回退默认
+      newapi.setRequestTimeoutMs(0);
+      assert.strictEqual(newapi.getRequestTimeoutMs(), 15_000);
+      newapi.setRequestTimeoutMs('abc');
+      assert.strictEqual(newapi.getRequestTimeoutMs(), 15_000);
+      newapi.setRequestTimeoutMs(15_000);
+      assert.strictEqual(newapi.getRequestTimeoutMs(), 15_000);
+
       console.log('✅ newapi tests passed');
     } finally {
       global.fetch = origFetch;
