@@ -10,6 +10,7 @@ const historyLib = require('./lib/history');
 const detailTab = require('./lib/detail-tab');
 const { writeBatch, writeIfChanged, buildSnapshot } = require('./lib/store-batch');
 const { createTrayIcons, trayVariantFor } = require('./lib/tray-icon');
+const { isWindowAlive, ensureUsableWindow, safeSend } = require('./lib/popup-guard');
 
 // 用 Chromium 网络栈替换 Node 全局 fetch：本机 Kaspersky TLS 拦截会让 Node 的 undici
 // fetch 对 api.ollama.com 间歇性抛 SELF_SIGNED_CERT_IN_CHAIN；net.fetch 走系统信任链，
@@ -423,7 +424,7 @@ function maybeRefreshOnPopupShow() {
 }
 
 function createPopupWindow() {
-  popupWindow = new BrowserWindow({
+  const win = new BrowserWindow({
     width: 360,
     height: 456,
     show: false,
@@ -436,31 +437,55 @@ function createPopupWindow() {
     focusable: false,
     webPreferences: { preload: path.join(__dirname, 'preload.js'), contextIsolation: true },
   });
-  popupWindow.loadFile(path.join(__dirname, 'renderer', 'popup.html'));
-  popupWindow.on('mouseleave', () => { hideTimer = setTimeout(() => hidePopup(), 200); });
-  popupWindow.on('mouseenter', () => { clearTimeout(hideTimer); });
+  popupWindow = win;
+  win.loadFile(path.join(__dirname, 'renderer', 'popup.html'));
+  win.on('mouseleave', () => { hideTimer = setTimeout(() => hidePopup(), 200); });
+  win.on('mouseenter', () => { clearTimeout(hideTimer); });
+  // 窗口被 destroy 后清掉引用，避免后续 getSize()/send() 打到已销毁对象。
+  // 按实例比对：旧窗口延迟到达的 closed 不得把已重建的新引用抹掉。
+  win.on('closed', () => {
+    if (popupWindow === win) {
+      popupWindow = null;
+      isPopupVisible = false;
+    }
+  });
+  return win;
+}
+
+// 拿到可用弹窗：存活则复用；引用还在但已销毁则重建（自愈）
+function ensurePopupWindow() {
+  const res = ensureUsableWindow({
+    get: () => popupWindow,
+    set: (win) => { popupWindow = win; },
+    create: () => createPopupWindow(),
+  });
+  if (res.staleDestroyed) log('popup window was destroyed, recreated');
+  return res.window;
 }
 
 function showPopup(position) {
-  if (!popupWindow || !tray) return;
+  if (!tray) return;
+  // popupWindow 可能已被 destroy：先自愈重建，再定位/显示，否则 getSize() 会抛
+  const win = ensurePopupWindow();
+  if (!isWindowAlive(win)) return;
   if (!position) position = lastTrayBounds || { x: 0, y: 0 };
-  const [width, height] = popupWindow.getSize();
+  const [width, height] = win.getSize();
   const display = screen.getDisplayNearestPoint(position);
   let x = Math.round(position.x - width / 2);
   let y = Math.round(position.y - height - 8);
   const wa = display.workArea;
   x = Math.max(wa.x + 8, Math.min(x, wa.x + wa.width - width - 8));
   if (y < wa.y + 8) y = position.y + 32;
-  popupWindow.setPosition(x, y, false);
-  popupWindow.showInactive();
-  popupWindow.setAlwaysOnTop(true, 'floating');
+  win.setPosition(x, y, false);
+  win.showInactive();
+  win.setAlwaysOnTop(true, 'floating');
   isPopupVisible = true;
-  if (lastError) popupWindow.webContents.send('quota-error', lastError, getLang());
-  else if (currentQuota) popupWindow.webContents.send('quota-update', currentQuota, getLang());
+  if (lastError) safeSend(win, (wc) => wc.send('quota-error', lastError, getLang()));
+  else if (currentQuota) safeSend(win, (wc) => wc.send('quota-update', currentQuota, getLang()));
   maybeRefreshOnPopupShow();
 }
 function hidePopup() {
-  if (!popupWindow) return;
+  if (!isWindowAlive(popupWindow)) { popupWindow = null; isPopupVisible = false; return; }
   popupWindow.hide();
   isPopupVisible = false;
 }
@@ -721,7 +746,7 @@ function refreshQuota(force) {
 
   refreshPromise = (async () => {
     if (popupWindow && isPopupVisible) {
-      popupWindow.webContents.send('quota-refreshing', getLang());
+      safeSend(popupWindow, (wc) => wc.send('quota-refreshing', getLang()));
     }
     try {
       currentQuota = await fetchQuota();
@@ -738,7 +763,7 @@ function refreshQuota(force) {
       appendHistory(currentQuota);
       maybeNotifyQuota(currentQuota);
       if (popupWindow && isPopupVisible) {
-        popupWindow.webContents.send('quota-update', currentQuota, getLang());
+        safeSend(popupWindow, (wc) => wc.send('quota-update', currentQuota, getLang()));
       }
       // 详情窗「额度」标签与弹窗同源：打开着就一起刷新
       broadcastDetailQuota('quota-update', currentQuota, getLang());
@@ -754,7 +779,7 @@ function refreshQuota(force) {
       log(`refresh failed code=${code} retryIn=${(delay / 1000).toFixed(0)}s err=${String(e && e.message || e)}`);
       updateTrayIcon(null, code);
       if (popupWindow && isPopupVisible) {
-        popupWindow.webContents.send('quota-error', code, getLang());
+        safeSend(popupWindow, (wc) => wc.send('quota-error', code, getLang()));
       }
       broadcastDetailQuota('quota-error', code, getLang());
       return { ok: false, quota: currentQuota, error: code };
@@ -801,7 +826,7 @@ ipcMain.handle('settings:clearKey', async () => {
   writeIfChanged(store, 'lastQuotaSnapshot', {});
   updateTrayIcon(null, 'NO_KEY');
   if (popupWindow && isPopupVisible) {
-    popupWindow.webContents.send('quota-error', 'NO_KEY', getLang());
+    safeSend(popupWindow, (wc) => wc.send('quota-error', 'NO_KEY', getLang()));
   }
   broadcastDetailQuota('quota-error', 'NO_KEY', getLang());
   return { ok: true, hasKey: !!getApiKey() };
@@ -822,8 +847,8 @@ ipcMain.handle('settings:savePrefs', async (_e, prefs) => {
 ipcMain.handle('settings:setLang', async (_e, lang) => {
   store.set('lang', lang === 'zh' ? 'zh' : 'en');
   buildTrayMenu();
-  if (popupWindow && !popupWindow.isDestroyed()) {
-    popupWindow.webContents.send('quota-lang', getLang());
+  if (popupWindow) {
+    safeSend(popupWindow, (wc) => wc.send('quota-lang', getLang()));
   }
   if (historyWindow && !historyWindow.isDestroyed()) {
     historyWindow.webContents.send('quota-lang', getLang());
@@ -915,7 +940,8 @@ if (!gotLock) {
   app.quit();
 } else {
   app.on('second-instance', () => {
-    if (popupWindow && !popupWindow.isDestroyed()) showPopup(lastTrayBounds);
+    // showPopup 内部已做存活判定与自愈，不再需要外部 isDestroyed 预检
+    if (tray) showPopup(lastTrayBounds);
   });
   app.whenReady().then(() => {
     if (process.platform === 'win32') app.setAppUserModelId('com.anaconda110.ollama-tray');
@@ -930,7 +956,13 @@ app.on('window-all-closed', () => {
   // 托盘常驻应用：窗口关闭不退出（由托盘菜单「退出」结束进程）
 });
 app.on('activate', () => {
-  if (BrowserWindow.getAllWindows().length === 0) createPopupWindow();
+  // 重建前先销毁旧窗口：旧引用可能已 destroy，存活时也避免叠出第二个 popup
+  if (isWindowAlive(popupWindow)) {
+    popupWindow.destroy();
+  }
+  popupWindow = null;
+  isPopupVisible = false;
+  createPopupWindow();
 });
 
 if (process.platform === 'darwin') app.dock.hide();
