@@ -657,15 +657,33 @@ async function buildDashboardView(range, nowMs) {
   });
 }
 
-// 看板 IPC 共用：成功返回 { ok, view }，失败返回 { ok:false, code }
+// 看板 IPC 共用：成功返回 { ok, view, user }，失败返回 { ok:false, code }
 async function dashboardResult(range) {
   try {
     const view = await buildDashboardView(range, Date.now());
-    return { ok: true, view };
+    // 剩余额度卡随看板一起刷新（quota/usedQuota 来自 /api/user/self）
+    let user = null;
+    try {
+      user = await withNewapiSession(() => newapi.fetchSelf());
+    } catch (e) {
+      log(`newapi self failed: ${e && e.message || e}`);
+    }
+    broadcastDetailUpdate({ view, user });
+    return { ok: true, view, user };
   } catch (e) {
     const code = (e && e.message) || 'FAILED';
     log(`newapi dashboard failed (${range}): ${code}`);
     return { ok: false, code };
+  }
+}
+
+// 看板数据更新后推给详情窗口；渲染层用 lastRequestAt 过滤自己请求的回声，避免自激
+function broadcastDetailUpdate(payload) {
+  if (!detailWindow || detailWindow.isDestroyed()) return;
+  try {
+    detailWindow.webContents.send('detail-update', payload);
+  } catch (e) {
+    log(`detail-update send failed: ${e && e.message || e}`);
   }
 }
 

@@ -30,6 +30,7 @@ const state = {
   hoverIndex: -1,       // 趋势图悬停桶下标
   refreshing: false,
   lastDashboardAt: 0,   // 上次看板数据时间，用于防抖重复请求
+  lastRequestAt: 0,     // 上次发起看板请求的时间，用于忽略 detail-update 回声
 };
 
 // ─── 状态徽章 ───
@@ -124,6 +125,21 @@ function renderSummary(summary) {
   setCard('sumCacheRead', fmtNum(s.cacheRead), fmtFull(s.cacheRead));
   setCard('sumRpm', fmtNum(s.rpm), fmtFull(s.rpm));
   setCard('sumTpm', fmtNum(s.tpm), fmtFull(s.tpm));
+}
+
+// 剩余额度卡：NewAPI 的 user.quota 即「剩余额度」（钱包页口径，总额度=已用+剩余），
+// 按 500000 quota = $1 换算；0 / -1 显示「不限」
+function renderRemaining(user) {
+  const el = $('sumRemaining');
+  if (!el) return;
+  const fmt = window.QuotaFormat;
+  if (!fmt) {
+    el.textContent = '–';
+    return;
+  }
+  const r = fmt.formatRemaining(user && user.quota, user && user.usedQuota);
+  el.textContent = r.text;
+  el.title = r.title;
 }
 
 // ─── 模型表 ───
@@ -541,14 +557,17 @@ let dashInFlightRange = null;
 let dashSeq = 0;
 
 // 把 buildView 产出的 view 应用到页面（看板与兼容刷新共用）
-function applyView(view) {
+// user 由主进程随看板一起返回，用于同步「剩余额度」卡
+function applyView(view, user) {
   if (!view) return;
+  if (user) state.user = user;
   state.range = RANGES[view.range] ? view.range : state.range;
   syncRangeButtons();
   state.view = view;
   state.hoverIndex = -1;
   hideTip();
   renderSummary(view.summary);
+  renderRemaining(state.user);
   renderModels(view.models);
   drawChart();
   updateFootNote(view);
@@ -566,13 +585,14 @@ function loadDashboard(range) {
   }
 
   const seq = ++dashSeq;
+  state.lastRequestAt = Date.now();
   setStatus('加载中…');
   const p = (async () => {
     try {
       const r = await fn(target);
       if (seq !== dashSeq) return; // 已有更新的请求，丢弃旧结果
       if (r && r.ok && r.view) {
-        applyView(r.view);
+        applyView(r.view, r.user);
         setStatus(`已更新 ${fmtClockFromNow()}`, '');
       } else {
         handleError((r && r.code) || 'FAILED');
@@ -627,6 +647,7 @@ function handleError(code) {
 // ─── 空状态 ───
 function renderEmpty() {
   renderSummary({});
+  setCard('sumRemaining', '–');
   renderModels([]);
   state.view = null;
   state.hoverIndex = -1;
@@ -718,7 +739,7 @@ async function onRefresh() {
       try {
         const r = await window.api.detailRefresh();
         if (r && r.ok && r.view && r.view.range === '7d') {
-          applyView(r.view);
+          applyView(r.view, r.user);
           setStatus(`已更新 ${fmtClockFromNow()}`, '');
           handled = true;
         } else if (r && r.ok === false) {
@@ -732,6 +753,33 @@ async function onRefresh() {
   } finally {
     state.refreshing = false;
   }
+}
+
+// ─── 自动刷新 ───
+// 默认 60 秒；窗口隐藏时暂停，回到前台立即刷新一次再恢复；窗口关闭时清理。
+const AUTO_REFRESH_MS = 60 * 1000;
+let autoRefresh = null;
+
+function tickRefresh() {
+  if (document.hidden) return;
+  void loadDashboard(state.range);
+  if (state.tab === 'logs' && state.logsLoaded) void loadLogs(state.logPage);
+}
+
+function startAutoRefresh() {
+  const mod = window.AutoRefresh;
+  if (!mod || autoRefresh) return;
+  autoRefresh = mod.createAutoRefresh({
+    intervalMs: AUTO_REFRESH_MS,
+    onTick: tickRefresh,
+    setIntervalFn: (fn, ms) => window.setInterval(fn, ms),
+    clearIntervalFn: (id) => window.clearInterval(id),
+  });
+  autoRefresh.start();
+}
+
+function stopAutoRefresh() {
+  if (autoRefresh) autoRefresh.stop();
 }
 
 // ─── 事件绑定 ───
@@ -775,10 +823,25 @@ function bindEvents() {
     } catch (_) { /* 忽略：不支持时仅依赖 resize 事件 */ }
   }
 
-  // 兼容旧主进程推送：收到 detail-update 后按当前范围重新拉取（防抖）
+  // 主进程在每次看板数据更新后广播 detail-update；自己的请求也会触发，2 秒内视为回声
   if (window.api && typeof window.api.onDetailUpdate === 'function') {
-    window.api.onDetailUpdate(() => scheduleReload());
+    window.api.onDetailUpdate((payload) => {
+      if (dashInFlight || Date.now() - state.lastRequestAt < 2000) return;
+      if (payload && payload.view) {
+        applyView(payload.view, payload.user);
+        setStatus(`已更新 ${fmtClockFromNow()}`, '');
+        return;
+      }
+      scheduleReload();
+    });
   }
+
+  // 可见性：隐藏暂停定时器，回到前台立即刷新一次再恢复
+  document.addEventListener('visibilitychange', () => {
+    if (autoRefresh) autoRefresh.onVisibility(document.hidden);
+  });
+  window.addEventListener('pagehide', stopAutoRefresh);
+  window.addEventListener('beforeunload', stopAutoRefresh);
 }
 
 // ─── 初始化 ───
@@ -811,6 +874,7 @@ async function init() {
   }
 
   state.user = st.user || null;
+  renderRemaining(state.user);
   const cfg = st.config || {};
   if (!cfg.hasCreds) {
     setStatus('未配置 NewAPI 凭证', 'warn');
@@ -821,6 +885,7 @@ async function init() {
   }
 
   await loadDashboard(state.range);
+  startAutoRefresh();
   // 若用户在状态请求返回前就切到了日志标签（已在加载中则不重复请求）
   if (state.tab === 'logs' && !state.logsLoaded && !state.logsLoading) void loadLogs(1);
 }
