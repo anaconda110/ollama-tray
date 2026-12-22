@@ -8,6 +8,7 @@ const newapiView = require('./lib/newapi-view');
 const historyLib = require('./lib/history');
 const detailTab = require('./lib/detail-tab');
 const { writeBatch, writeIfChanged, buildSnapshot } = require('./lib/store-batch');
+const { createTrayIcons, trayVariantFor } = require('./lib/tray-icon');
 
 // 用 Chromium 网络栈替换 Node 全局 fetch：本机 Kaspersky TLS 拦截会让 Node 的 undici
 // fetch 对 api.ollama.com 间歇性抛 SELF_SIGNED_CERT_IN_CHAIN；net.fetch 走系统信任链，
@@ -348,26 +349,18 @@ function maybeNotifyQuota(quota) {
 }
 
 // ─── 托盘图标（状态角标）────────────────────────────────
-const TRAY_ICON_VARIANTS = {
-  ok: 'tray-ok.png',
-  warn: 'tray-warn.png',
-  error: 'tray-error.png',
-  idle: 'tray-idle.png',
-};
+// 4 个变体的 nativeImage 进程内缓存一次；变体没变就不 setImage。
+const trayIcons = createTrayIcons({
+  nativeImage,
+  assetsDir: path.join(__dirname, 'assets'),
+  templateImage: process.platform === 'darwin',
+});
 function loadTrayIcon(variant) {
-  const name = TRAY_ICON_VARIANTS[variant] || TRAY_ICON_VARIANTS.idle;
-  const icon = nativeImage.createFromPath(path.join(__dirname, 'assets', name));
-  if (process.platform === 'darwin') icon.setTemplateImage(true);
-  return icon;
+  return trayIcons.load(variant);
 }
 function updateTrayIcon(quota, errCode) {
   if (!tray) return;
-  let variant = 'idle';
-  if (!errCode && quota && quota.weekly && typeof quota.weekly.used_pct === 'number') {
-    const w = quota.weekly.used_pct;
-    variant = w >= 90 ? 'error' : w >= 70 ? 'warn' : 'ok';
-  }
-  tray.setImage(loadTrayIcon(variant));
+  trayIcons.update(tray, trayVariantFor(quota, errCode));
 }
 
 function buildTrayMenu() {
@@ -402,6 +395,7 @@ function buildTrayMenu() {
 
 function createTray() {
   tray = new Tray(loadTrayIcon('idle'));
+  trayIcons.markApplied('idle'); // 构造时已带 idle 图标，避免首轮刷新重复 setImage
   buildTrayMenu();
 
   tray.on('mouse-enter', (_e, position) => {
