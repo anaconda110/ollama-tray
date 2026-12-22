@@ -35,7 +35,7 @@
     "build:mac": "electron-builder --mac --publish never",
     "build:linux": "electron-builder --linux --publish never",
     "postinstall": "electron-builder install-app-deps",
-    "test": "node test/quota.test.js && node test/history.test.js && node test/newapi.test.js && node test/detail-ui.test.js && node test/detail-tab.test.js && node test/log-table.test.js && node test/store-batch.test.js && node test/tray-icon.test.js",
+    "test": "node test/quota.test.js && node test/history.test.js && node test/newapi.test.js && node test/dashboard.test.js && node test/detail-ui.test.js && node test/detail-tab.test.js && node test/log-table.test.js && node test/store-batch.test.js && node test/tray-icon.test.js",
     "shot": "electron scripts/popup-shot.js"
   },
   "keywords": [
