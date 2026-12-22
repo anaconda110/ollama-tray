@@ -20,12 +20,13 @@ jobs:
           node-version: 22
           cache: npm
       - run: npm ci
+        env:
+          ELECTRON_SKIP_BINARY_DOWNLOAD: '1'
       - name: Syntax check
         run: |
           node --check main.js
           node --check preload.js
           node --check lib/quota.js
-          node --check lib/cost.js
           node --check lib/newapi.js
           node --check lib/history.js
           node --check renderer/popup.js
