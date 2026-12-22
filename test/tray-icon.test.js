@@ -26,7 +26,11 @@ assert.strictEqual(trayVariantFor(q(70), null), 'warn');
 assert.strictEqual(trayVariantFor(q(89), null), 'warn');
 assert.strictEqual(trayVariantFor(q(90), null), 'error');
 assert.strictEqual(trayVariantFor(q(100), null), 'error');
-assert.strictEqual(trayVariantFor(q(95), 'TIMEOUT'), 'idle', '错误码压过额度');
+assert.strictEqual(trayVariantFor(q(95), 'TIMEOUT'), 'error', '错误码压过额度（非 NO_KEY）');
+assert.strictEqual(trayVariantFor(q(95), 'FAILED'), 'error');
+assert.strictEqual(trayVariantFor(q(95), 'KEY_INVALID'), 'error');
+assert.strictEqual(trayVariantFor(q(95), 'NO_KEY'), 'idle', '未配置 Key 不是故障态');
+assert.strictEqual(trayVariantFor(null, 'FAILED'), 'error', '失败时即使没有 quota 也走 error');
 assert.strictEqual(trayVariantFor(null, null), 'idle');
 assert.strictEqual(trayVariantFor({ weekly: { used_pct: '88' } }, null), 'idle', '非数字不算');
 assert.strictEqual(trayVariantFor({}, null), 'idle');
@@ -132,6 +136,13 @@ function makeHarness({ templateImage = false } = {}) {
   assert.ok(mainSrc.includes("trayIcons.markApplied('idle')"), 'createTray 后同步去重状态');
   assert.ok(!/tray\.setImage\(/.test(mainSrc), 'main.js 不再直接 setImage');
   assert.ok(!/function loadTrayIcon[\s\S]{0,200}createFromPath/.test(mainSrc), 'loadTrayIcon 不再直接解码');
+}
+
+// 9) main.js 接线：#39 tooltip 两处设置（构造托盘 + 每次刷新）
+{
+  const mainSrc = fs.readFileSync(path.join(__dirname, '..', 'main.js'), 'utf8');
+  assert.strictEqual((mainSrc.match(/tray\.setToolTip\(/g) || []).length, 2, 'createTray 与 updateTrayIcon 各设一次');
+  assert.strictEqual((mainSrc.match(/tray\.setToolTip\(t\('tooltip'\)\)/g) || []).length, 2, '两处都用 I18N.tooltip');
 }
 
 console.log('tray-icon tests passed');

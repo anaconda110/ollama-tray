@@ -29,6 +29,8 @@ contextBridge.exposeInMainWorld('api', {
   hasKey: () => ipcRenderer.invoke('settings:hasKey'),
   getPrefs: () => ipcRenderer.invoke('settings:getPrefs'),
   savePrefs: (prefs) => ipcRenderer.invoke('settings:savePrefs', prefs),
+  // 设置页保存偏好后主进程广播，看板按新的刷新间隔重建定时器
+  onPrefsChanged: (callback) => ipcRenderer.on('prefs-changed', (_e, prefs) => callback(prefs)),
   openKeysPage: () => ipcRenderer.invoke('settings:openKeysPage'),
   getLang: () => ipcRenderer.invoke('app:getLang'),
   setLang: (lang) => ipcRenderer.invoke('settings:setLang', lang),

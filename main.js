@@ -8,7 +8,7 @@ const newapiView = require('./lib/newapi-view');
 const dashboardLib = require('./lib/dashboard');
 const historyLib = require('./lib/history');
 const detailTab = require('./lib/detail-tab');
-const { writeBatch, writeIfChanged, buildSnapshot } = require('./lib/store-batch');
+const { writeBatch } = require('./lib/store-batch');
 const { createTrayIcons, trayVariantFor } = require('./lib/tray-icon');
 const { isWindowAlive, ensureUsableWindow, safeSend } = require('./lib/popup-guard');
 const secretStore = require('./lib/secret-store');
@@ -58,8 +58,6 @@ const store = new Store({
     /** NewAPI 会话刷新令牌（safeStorage 加密后存 base64），用于续期而不新建会话 */
     newapiRefreshToken: { type: 'string', default: '' },
     newapiSessionSid: { type: 'string', default: '' },
-    /** 上次 Ollama usage 采样（用于计算 5h/周额度变化与成本分摊）；仅内容变化时落盘，ts = 该次变化时间 */
-    lastQuotaSnapshot: { type: 'object', default: {} },
     /** 额度告警状态（按周窗口 reset_at 去重，避免重复弹通知） */
     alertState: { type: 'object', default: {} },
     /** 详情窗上次停留的标签（dashboard / logs / quota），托盘「详情」重开时定位 */
@@ -381,6 +379,7 @@ function loadTrayIcon(variant) {
 }
 function updateTrayIcon(quota, errCode) {
   if (!tray) return;
+  tray.setToolTip(t('tooltip'));
   trayIcons.update(tray, trayVariantFor(quota, errCode));
 }
 
@@ -416,6 +415,7 @@ function buildTrayMenu() {
 
 function createTray() {
   tray = new Tray(loadTrayIcon('idle'));
+  tray.setToolTip(t('tooltip'));
   trayIcons.markApplied('idle'); // 构造时已带 idle 图标，避免首轮刷新重复 setImage
   buildTrayMenu();
 
@@ -773,11 +773,8 @@ function refreshQuota(force) {
       failCount = 0;
       nextRetryAt = 0;
       lastError = null;
-      // 锚点 + usage 快照：比较后写、合并成一次全量写（都没变化时 0 次落盘）
-      const updates = applyFixedResetAnchor(currentQuota);
-      const snapshot = buildSnapshot(store, currentQuota, Date.now());
-      if (snapshot) updates.lastQuotaSnapshot = snapshot;
-      writeBatch(store, updates);
+      // 锚点比较后写：没变化时 0 次落盘
+      writeBatch(store, applyFixedResetAnchor(currentQuota));
       updateTrayIcon(currentQuota);
       appendHistory(currentQuota);
       maybeNotifyQuota(currentQuota);
@@ -842,7 +839,6 @@ ipcMain.handle('settings:clearKey', async () => {
   lastError = 'NO_KEY';
   failCount = 0;
   nextRetryAt = 0;
-  writeIfChanged(store, 'lastQuotaSnapshot', {});
   updateTrayIcon(null, 'NO_KEY');
   if (popupWindow && isPopupVisible) {
     safeSend(popupWindow, (wc) => wc.send('quota-error', 'NO_KEY', getLang()));
@@ -861,6 +857,8 @@ ipcMain.handle('settings:savePrefs', async (_e, prefs) => {
   store.set('refreshInterval', refreshInterval);
   store.set('popupRefreshStaleSec', popupRefreshStaleSec);
   scheduleRefreshTimer();
+  // 看板窗口开着时按新间隔重建自动刷新定时器（页脚「已更新」节奏随之变化）
+  broadcastDetailQuota('prefs-changed', { refreshInterval, popupRefreshStaleSec });
   return { ok: true, refreshInterval, popupRefreshStaleSec };
 });
 ipcMain.handle('settings:setLang', async (_e, lang) => {
