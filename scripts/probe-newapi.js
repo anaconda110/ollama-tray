@@ -22,6 +22,11 @@ function decrypt(raw) {
   try { return safeStorage.decryptString(Buffer.from(raw, 'base64')); } catch { return ''; }
 }
 
+function encrypt(raw) {
+  if (!raw || !safeStorage || !safeStorage.isEncryptionAvailable()) return raw || '';
+  return safeStorage.encryptString(raw).toString('base64');
+}
+
 function brief(obj, depth = 0) {
   if (obj === null || obj === undefined) return obj;
   if (typeof obj !== 'object') return obj;
@@ -61,15 +66,37 @@ app.whenReady().then(async () => {
     } catch (e) {
       failed++;
       console.log(`\n[FAIL] ${name}: ${e && e.message ? e.message : e}`);
+      if (e && e.code === 'AUTH_SESSION_LIMIT') console.log(`   ${newapi.AUTH_SESSION_LIMIT_GUIDE}`);
       return null;
     }
   };
 
   newapi.setEndpoint(baseUrl);
+  // 优先复用上次留下的 refresh token：/api/user/auth/refresh 不新建服务端会话
+  newapi.setSession({
+    refreshToken: decrypt(store.get('newapiRefreshToken') || ''),
+    sid: store.get('newapiSessionSid') || '',
+  });
+  const persistSession = () => {
+    const s = newapi.getSession();
+    store.set('newapiRefreshToken', encrypt(s.refreshToken || ''));
+    store.set('newapiSessionSid', s.sessionId || '');
+  };
 
-  await step('login', async () => {
+  await step('auth (refresh 优先)', async () => {
+    if (newapi.getSession().refreshToken) {
+      try {
+        const r = await newapi.refresh();
+        persistSession();
+        return { path: 'refresh', expiresAt: r.expiresAt, user: r.user && r.user.username };
+      } catch (e) {
+        console.log(`   refresh 失败（${(e && (e.code || e.status || e.message)) || e}），回退到 login`);
+        newapi.clearSession();
+      }
+    }
     const r = await newapi.login(username, password);
-    return { token: r && r.token ? 'present' : 'MISSING', user: r && r.user };
+    persistSession();
+    return { path: 'login', token: r && r.token ? 'present' : 'MISSING', user: r && r.user };
   });
 
   await step('fetchSelf', () => newapi.fetchSelf());

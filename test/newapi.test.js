@@ -313,6 +313,86 @@ function run() {
       const logUrl = calls.find((u) => u.includes('/api/log/'));
       assert.ok(logUrl && logUrl.includes('/api/log/?'), `/api/log/ 带尾斜杠: ${logUrl}`);
 
+      // ─── 会话续期：登录抓 refresh cookie / refresh 轮换 / 409 错误码 ───
+      newapi.clearSession();
+      let lastOptions = null;
+      global.fetch = async (url, options) => {
+        lastOptions = options;
+        if (url.includes('/api/user/login')) {
+          return {
+            ok: true,
+            status: 200,
+            headers: { getSetCookie: () => ['new_api_refresh=sid-1.secret-1; Path=/; HttpOnly; SameSite=Strict'] },
+            json: async () => ({
+              success: true,
+              data: {
+                access_token: 'access-1',
+                access_expires_at: 1800000000,
+                session: { sid: 'sid-1' },
+                user: { username: 'root' },
+              },
+            }),
+          };
+        }
+        if (url.includes('/api/user/auth/refresh')) {
+          return {
+            ok: true,
+            status: 200,
+            headers: { getSetCookie: () => ['new_api_refresh=sid-1.secret-2; Path=/; HttpOnly'] },
+            json: async () => ({
+              success: true,
+              data: {
+                access_token: 'access-2',
+                access_expires_at: 1800000900,
+                session: { sid: 'sid-1' },
+                user: { username: 'root' },
+              },
+            }),
+          };
+        }
+        throw new Error(`unexpected url ${url}`);
+      };
+
+      const loginSession = await newapi.login('u', 'p');
+      assert.strictEqual(loginSession.refreshToken, 'sid-1.secret-1', '登录抓取 new_api_refresh cookie');
+      assert.strictEqual(loginSession.sid, 'sid-1');
+      assert.deepStrictEqual(newapi.getSession(), { refreshToken: 'sid-1.secret-1', sessionId: 'sid-1' });
+
+      const refreshed = await newapi.refresh();
+      assert.strictEqual(refreshed.token, 'access-2');
+      assert.strictEqual(newapi.getSession().refreshToken, 'sid-1.secret-2', 'refresh 轮换后的 cookie 被保存');
+      assert.strictEqual(lastOptions.headers.Cookie, 'new_api_refresh=sid-1.secret-1');
+      assert.strictEqual(lastOptions.headers['X-Auth-Session'], 'sid-1');
+
+      // refresh 失效 -> 401 且带 code（调用方据此决定是否重新 login）
+      global.fetch = async () => ({
+        ok: false,
+        status: 401,
+        json: async () => ({ success: false, code: 'AUTH_UNAUTHORIZED', message: 'Unauthorized' }),
+      });
+      await assert.rejects(() => newapi.refresh(), (e) => e.status === 401 && e.code === 'AUTH_UNAUTHORIZED');
+
+      // 登录被会话上限挡住 -> 409 + AUTH_SESSION_LIMIT（服务端 code 不能被吞掉）
+      global.fetch = async () => ({
+        ok: false,
+        status: 409,
+        json: async () => ({ success: false, code: 'AUTH_SESSION_LIMIT', message: 'Conflict' }),
+      });
+      await assert.rejects(
+        () => newapi.login('u', 'p'),
+        (e) => e.status === 409 && e.code === 'AUTH_SESSION_LIMIT' && /AUTH_SESSION_LIMIT/.test(e.message)
+      );
+
+      // logout 带 refresh cookie 并清空本地会话
+      newapi.setSession({ refreshToken: 'sid-9.secret-9', sid: 'sid-9' });
+      global.fetch = async (url, options) => {
+        lastOptions = options;
+        return { ok: true, status: 200, json: async () => ({ success: true, data: {} }) };
+      };
+      assert.strictEqual(await newapi.logout(), true);
+      assert.strictEqual(lastOptions.headers.Cookie, 'new_api_refresh=sid-9.secret-9');
+      assert.deepStrictEqual(newapi.getSession(), { refreshToken: '', sessionId: '' });
+
       // 登录 429 -> 限流错误文案
       global.fetch = async () => ({ ok: false, status: 429, json: async () => ({}) });
       await assert.rejects(

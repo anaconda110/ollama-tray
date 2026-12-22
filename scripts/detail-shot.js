@@ -1,5 +1,8 @@
 // 用真实 NewAPI 数据加载看板页并截图，验证 UI 渲染（不改动应用本身）。
 // 运行：npx electron scripts/detail-shot.js [输出路径]
+// 会话来源：复用主程序持久化的 new_api_refresh（走 /api/user/auth/refresh），
+// 不在这里重新 login——否则每跑一次截图就会多一条服务端会话，累积触发 409 AUTH_SESSION_LIMIT。
+// 没有可复用会话时会跳过并提示「需要先运行主程序登录一次」。
 
 const { app, BrowserWindow, ipcMain, safeStorage } = require('electron');
 const Store = require('electron-store');
@@ -23,11 +26,24 @@ function decrypt(raw) {
   try { return safeStorage.decryptString(Buffer.from(raw, 'base64')); } catch { return ''; }
 }
 
-let cfg = { baseUrl: '', username: '', password: '', hasCreds: false };
+function encrypt(raw) {
+  if (!raw || !safeStorage || !safeStorage.isEncryptionAvailable()) return raw || '';
+  return safeStorage.encryptString(raw).toString('base64');
+}
 
-async function ensureLogin() {
+let store = null;
+let cfg = { baseUrl: '', username: '', hasCreds: false };
+let sessionReady = false;
+
+// 只续期既有会话，不新建：refresh 轮换后的 token 写回配置，供下次复用
+async function ensureSession() {
+  if (sessionReady) return;
   newapi.setEndpoint(cfg.baseUrl);
-  await newapi.login(cfg.username, cfg.password);
+  await newapi.refresh();
+  const s = newapi.getSession();
+  store.set('newapiRefreshToken', encrypt(s.refreshToken || ''));
+  store.set('newapiSessionSid', s.sessionId || '');
+  sessionReady = true;
 }
 
 async function buildView(range) {
@@ -45,18 +61,31 @@ async function buildView(range) {
 }
 
 app.whenReady().then(async () => {
-  const store = new Store({ name: 'ollama-tray-config' });
+  store = new Store({ name: 'ollama-tray-config' });
+  const refreshRaw = decrypt(store.get('newapiRefreshToken') || '');
   cfg = {
     baseUrl: store.get('newapiBaseUrl') || '',
     username: store.get('newapiUsername') || '',
-    password: decrypt(store.get('newapiPassword') || ''),
+    hasCreds: !!(store.get('newapiBaseUrl') || '') && !!refreshRaw,
   };
-  cfg.hasCreds = !!(cfg.baseUrl && cfg.username && cfg.password);
+  if (!cfg.hasCreds) {
+    console.log('需要先运行主程序登录一次：配置里没有可复用的 NewAPI 会话（newapiRefreshToken 缺失或无法解密），跳过截图。');
+    app.exit(2);
+    return;
+  }
+  newapi.setSession({ refreshToken: refreshRaw, sid: store.get('newapiSessionSid') || '' });
+  try {
+    await ensureSession();
+  } catch (e) {
+    console.log(`需要先运行主程序登录一次：会话续期失败（${(e && (e.code || e.status || e.message)) || e}），跳过截图。`);
+    app.exit(2);
+    return;
+  }
 
   ipcMain.handle('newapi:status', async () => {
     if (!cfg.hasCreds) return { ok: false, error: 'NO_CONFIG', config: { hasCreds: false } };
     try {
-      await ensureLogin();
+      await ensureSession();
       const u = await newapi.fetchSelf();
       return { ok: true, config: { hasCreds: true, baseUrl: cfg.baseUrl, username: cfg.username }, user: u };
     } catch (e) {
@@ -66,7 +95,7 @@ app.whenReady().then(async () => {
 
   const dashboard = async (range) => {
     try {
-      await ensureLogin();
+      await ensureSession();
       return { ok: true, view: await buildView(range) };
     } catch (e) {
       return { ok: false, code: e.message };
@@ -77,7 +106,7 @@ app.whenReady().then(async () => {
   ipcMain.handle('detail:refresh', () => dashboard('7d'));
   ipcMain.handle('newapi:logs', async (_e, opts) => {
     try {
-      await ensureLogin();
+      await ensureSession();
       const win = newapiView.rangeWindow(opts && opts.range, Date.now());
       const result = await newapi.fetchLogs({
         startMs: win.startMs, endMs: win.endMs,

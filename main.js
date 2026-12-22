@@ -47,6 +47,9 @@ const store = new Store({
     newapiBaseUrl: { type: 'string', default: '' },
     newapiUsername: { type: 'string', default: '' },
     newapiPassword: { type: 'string', default: '' },
+    /** NewAPI 会话刷新令牌（safeStorage 加密后存 base64），用于续期而不新建会话 */
+    newapiRefreshToken: { type: 'string', default: '' },
+    newapiSessionSid: { type: 'string', default: '' },
     /** 上次 Ollama usage 采样（用于计算 5h/周额度变化与成本分摊） */
     lastQuotaSnapshot: { type: 'object', default: {} },
     /** 额度告警状态（按周窗口 reset_at 去重，避免重复弹通知） */
@@ -55,6 +58,7 @@ const store = new Store({
 });
 
 initStore(store, safeStorage);
+loadNewapiSession();
 
 // ─── NewAPI 密码安全存取（同 API Key：safeStorage 加密）────────────────
 function setNewapiPassword(raw) {
@@ -69,6 +73,36 @@ function getNewapiPassword() {
   if (!raw) return '';
   if (!safeStorage || !safeStorage.isEncryptionAvailable()) return raw;
   try { return safeStorage.decryptString(Buffer.from(raw, 'base64')); } catch { return ''; }
+}
+
+// ─── NewAPI refresh token 安全存取 + 跨启动会话恢复 ─────────────────────
+function setNewapiRefreshToken(raw) {
+  if (!raw || !safeStorage || !safeStorage.isEncryptionAvailable()) {
+    store.set('newapiRefreshToken', raw || '');
+    return;
+  }
+  store.set('newapiRefreshToken', safeStorage.encryptString(raw).toString('base64'));
+}
+function getNewapiRefreshToken() {
+  const raw = store.get('newapiRefreshToken') || '';
+  if (!raw) return '';
+  if (!safeStorage || !safeStorage.isEncryptionAvailable()) return raw;
+  try { return safeStorage.decryptString(Buffer.from(raw, 'base64')); } catch { return ''; }
+}
+// 启动时把持久化的 refresh token 还给数据层，后续用 refresh 续期而不是重新登录
+function loadNewapiSession() {
+  newapi.setSession({
+    refreshToken: getNewapiRefreshToken(),
+    sid: store.get('newapiSessionSid') || '',
+  });
+}
+// 把数据层当前的 refresh token / sid / access token 同步到 store 与本地缓存
+function persistNewapiSession() {
+  const s = newapi.getSession();
+  setNewapiRefreshToken(s.refreshToken || '');
+  store.set('newapiSessionSid', s.sessionId || '');
+  newapiToken = newapi.getAccessToken() || newapiToken;
+  newapiTokenExpiresAt = newapi.getAccessExpiresAt() || newapiTokenExpiresAt;
 }
 const newapiConfig = () => ({
   baseUrl: store.get('newapiBaseUrl') || '',
@@ -514,22 +548,44 @@ function loadHistoryView(range) {
   return historyLib.buildHistoryView(historyCache.records, r, Date.now());
 }
 
-// ─── NewAPI 登录会话缓存（按 token 过期时间刷新，遇 401 自动重登一次）──────
-// NewAPI 登录有 429 限流，不能每次刷新都 login，故缓存 token 并共享并发登录。
-// v1.0 的 access_token 默认 15 分钟过期，因此 TTL 取登录响应里的 access_expires_at；
-// 响应没给时按 10 分钟保守兜底，且总在过期前 60 秒就提前刷新。
+// ─── NewAPI 会话缓存（refresh 优先，401 时续期重试一次）─────────────────
+// NewAPI v1.0 每次 login 都新建一条 30 天会话，单用户活跃会话默认上限 50
+// （AUTH_SESSION_LIMIT）。登录响应里的 new_api_refresh cookie 持久化后，
+// 统一用 /api/user/auth/refresh 续期，只有 refresh 失效时才重新 login。
+// access_token 默认 15 分钟过期：TTL 取响应里的 access_expires_at，缺失按 10 分钟兜底，
+// 且总在过期前 60 秒提前续期。
 const NEWAPI_TOKEN_FALLBACK_TTL_MS = 10 * 60 * 1000;
 const NEWAPI_TOKEN_REFRESH_MARGIN_MS = 60 * 1000;
 let newapiToken = '';
 let newapiTokenExpiresAt = 0;
 let newapiLoginPromise = null;
 
+// 只清内存里的 access token（保留 refresh token，供 401 后走 refresh）
 function resetNewapiSession() {
   newapiToken = '';
   newapiTokenExpiresAt = 0;
 }
 
-// 确保已登录（必要时 login）；并发调用共享同一次登录，避免触发限流
+// 会话彻底失效：连同持久化的 refresh token 一起清掉
+function dropNewapiSession() {
+  resetNewapiSession();
+  newapi.clearSession();
+  setNewapiRefreshToken('');
+  store.set('newapiSessionSid', '');
+}
+
+// 鉴权失效判断：401，或 AUTH_UNAUTHORIZED / AUTH_SESSION_MISMATCH / AUTH_SESSION_REVOKED
+function isNewapiAuthError(e) {
+  if (!e) return false;
+  if (Number(e.status) === 401) return true;
+  const code = String(e.code || '');
+  if (code === 'AUTH_UNAUTHORIZED' || code === 'AUTH_SESSION_MISMATCH' || code === 'AUTH_SESSION_REVOKED') return true;
+  const msg = String(e.message || e);
+  return /401|unauthorized|未登录/i.test(msg);
+}
+
+// 确保拿到可用 access token：有 refresh token 先 refresh（不新建会话），失败再 login；
+// 并发调用共享同一次续期，避免触发登录限流。
 async function ensureNewapiSession(force) {
   const cfg = newapiConfig();
   if (!cfg.hasCreds) throw new Error('NO_CONFIG');
@@ -538,23 +594,29 @@ async function ensureNewapiSession(force) {
   if (newapiLoginPromise) return newapiLoginPromise;
   newapiLoginPromise = (async () => {
     newapi.setEndpoint(cfg.baseUrl);
+    if (newapi.getSession().refreshToken) {
+      try {
+        await newapi.refresh();
+        persistNewapiSession();
+        return newapiToken;
+      } catch (e) {
+        // 网络/服务异常直接抛出：不要误判成会话失效而多 login 一条会话
+        if (!isNewapiAuthError(e)) throw e;
+        dropNewapiSession();
+      }
+    }
     const r = await newapi.login(cfg.username, cfg.password);
     // 契约：login 返回 { token, expiresAt }；兼容旧实现直接返回 token 字符串
     newapiToken = (r && r.token) || (typeof r === 'string' ? r : '');
     const exp = (r && Number(r.expiresAt)) || 0;
     newapiTokenExpiresAt = exp > 0 ? exp : Date.now() + NEWAPI_TOKEN_FALLBACK_TTL_MS;
+    persistNewapiSession();
     return newapiToken;
   })().finally(() => { newapiLoginPromise = null; });
   return newapiLoginPromise;
 }
 
-// 鉴权失效判断：NewAPI 返回 401 / 未登录
-function isNewapiAuthError(e) {
-  const msg = String((e && e.message) || e || '');
-  return /401|unauthorized|未登录/i.test(msg);
-}
-
-// 统一请求包装：token 过期（401）时清缓存并重新登录一次再重试
+// 统一请求包装：token 过期（401）时清 access token 并续期（refresh 优先）后重试一次
 async function withNewapiSession(fn) {
   await ensureNewapiSession(false);
   try {
@@ -754,18 +816,21 @@ ipcMain.handle('app:getLang', () => getLang());
 
 // ─── NewAPI 凭证 + 数据看板 IPC ───────────────────────────
 ipcMain.handle('newapi:saveConfig', async (_e, { baseUrl, username, password }) => {
+  // 凭证变更前先吊销本应用旧会话，主动释放服务端会话名额（失败不影响保存）
+  try { await newapi.logout(); } catch { /* 忽略：旧会话可能已失效 */ }
   store.set('newapiBaseUrl', String(baseUrl || '').trim());
   store.set('newapiUsername', String(username || '').trim());
   setNewapiPassword(String(password || ''));
-  resetNewapiSession(); // 凭证变更：丢弃旧 token
+  dropNewapiSession(); // 凭证变更：丢弃旧 token 与 refresh token
   buildTrayMenu();
   return { ok: true, config: newapiConfig() };
 });
 ipcMain.handle('newapi:clearConfig', async () => {
+  try { await newapi.logout(); } catch { /* 忽略 */ }
   store.set('newapiBaseUrl', '');
   store.set('newapiUsername', '');
   store.set('newapiPassword', '');
-  resetNewapiSession();
+  dropNewapiSession();
   buildTrayMenu();
   return { ok: true, config: newapiConfig() };
 });
