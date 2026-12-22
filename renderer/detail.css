@@ -82,7 +82,7 @@ body {
 .range-btn.active:hover, .tab.active:hover { color: #fff; }
 
 /* ─── 总览卡 ─── */
-.summary { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 10px; flex-shrink: 0; margin-bottom: 12px; }
+.summary { display: grid; grid-template-columns: repeat(6, minmax(0, 1fr)); gap: 10px; flex-shrink: 0; margin-bottom: 12px; }
 .card {
   background: #fff; border-radius: 14px; padding: 12px 14px;
   box-shadow: 0 2px 8px rgba(0,0,0,0.04); min-width: 0;

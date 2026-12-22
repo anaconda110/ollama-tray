@@ -38,6 +38,10 @@
   <!-- ─── 总览卡 ─── -->
   <section class="summary">
     <div class="card">
+      <div class="card-label">剩余额度</div>
+      <div class="card-num" id="sumRemaining">–</div>
+    </div>
+    <div class="card">
       <div class="card-label">总 token</div>
       <div class="card-num" id="sumTokens">–</div>
     </div>
@@ -138,6 +142,8 @@
     <span id="footNote">数据为 NewAPI 看板的全局聚合口径（管理员视角），token 不含缓存读写；RPM / TPM 由 NewAPI 固定按最近 60 秒统计，与所选时间范围无关。</span>
   </footer>
 
+  <script src="quota-format.js"></script>
+  <script src="auto-refresh.js"></script>
   <script src="detail.js"></script>
 </body>
 </html>
