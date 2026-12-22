@@ -29,9 +29,10 @@
       <button id="range7d" class="range-btn active" type="button">7 天</button>
       <button id="range30d" class="range-btn" type="button">30 天</button>
     </div>
-    <div class="tabs" role="tablist">
+    <div class="tabs" id="detailTabs" role="tablist">
       <button id="tabDashboard" class="tab active" type="button" role="tab" aria-selected="true">数据看板</button>
       <button id="tabLogs" class="tab" type="button" role="tab" aria-selected="false">使用日志</button>
+      <button id="tabQuota" class="tab" type="button" role="tab" aria-selected="false">Ollama 额度</button>
     </div>
   </div>
 
@@ -137,6 +138,74 @@
         </div>
       </section>
     </section>
+
+    <!-- Ollama 额度（与托盘弹窗同源，横向布局） -->
+    <section id="panelQuota" class="panel panel--quota" role="tabpanel" hidden>
+      <div class="quota-layout">
+        <section class="quota-card">
+          <header class="q-head">
+            <div class="q-brand">
+              <img class="q-logo" src="../assets/ollama-square.png" alt="">
+              <div class="q-titles">
+                <h2 class="q-title">Ollama</h2>
+                <p class="q-sub">Cloud 配额</p>
+              </div>
+            </div>
+            <span class="status" id="qStatusBadge"><i class="dot"></i><span id="qStatusText">正常</span></span>
+          </header>
+
+          <div class="q-hero">
+            <span class="q-big" id="qHeroNum">–</span>
+            <span class="q-unit">%</span>
+            <span class="q-label"><span id="qHeroLabel">5h 已用</span> <span id="qPlanLabel"></span></span>
+          </div>
+
+          <div class="q-bar">
+            <div class="q-bar-meta"><span class="q-bar-label" id="qLabel5h">5h</span><span class="q-bar-pct" id="qPct5h">–</span></div>
+            <div class="q-track q-track--pink"><div class="q-fill" id="qFill5h" style="width:0%"></div></div>
+            <div class="q-reset"><span id="qReset5h">--</span> <span id="qReset5hSuffix">后重置</span></div>
+          </div>
+
+          <div class="q-bar">
+            <div class="q-bar-meta"><span class="q-bar-label" id="qLabelWeek">每周</span><span class="q-bar-pct" id="qPctWeek">–</span></div>
+            <div class="q-track q-track--orange"><div class="q-fill" id="qFillWeek" style="width:0%"></div></div>
+            <div class="q-reset"><span id="qResetWeek">--</span> <span id="qResetWeekSuffix">后重置</span></div>
+          </div>
+
+          <footer class="q-foot">
+            <span class="q-req" id="qReq24h"></span>
+            <span class="q-updated" id="qUpdated">–</span>
+          </footer>
+        </section>
+
+        <section class="quota-side table-block">
+          <div class="block-head">
+            <h2 class="block-title">额度对照</h2>
+            <span class="block-hint">与托盘弹窗同源</span>
+          </div>
+          <div class="q-table-wrap">
+            <table class="q-table">
+              <thead>
+                <tr>
+                  <th>来源</th>
+                  <th class="num">已用</th>
+                  <th class="num">剩余 / 重置</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr><td class="model-cell">Ollama 5h</td><td class="num" id="qRow5h">–</td><td class="num" id="qRow5hReset">–</td></tr>
+                <tr><td class="model-cell">Ollama 每周</td><td class="num" id="qRowWeek">–</td><td class="num" id="qRowWeekReset">–</td></tr>
+                <tr><td class="model-cell">NewAPI 钱包</td><td class="num">累计</td><td class="num" id="qRowRemain">–</td></tr>
+              </tbody>
+            </table>
+          </div>
+          <div class="q-actions">
+            <button id="qRefreshBtn" class="btn btn--primary" type="button">刷新额度</button>
+          </div>
+          <p class="q-note">NewAPI 与 Ollama 口径不同：钱包是剩余额度（500000 quota = $1），Ollama 是滚动窗口用量百分比，同屏只做对照，不混算。</p>
+        </section>
+      </div>
+    </section>
   </main>
 
   <footer class="foot">
@@ -146,6 +215,7 @@
   <script src="quota-format.js"></script>
   <script src="auto-refresh.js"></script>
   <script src="log-table.js"></script>
+  <script src="detail-tabs.js"></script>
   <script src="detail.js"></script>
 </body>
 </html>

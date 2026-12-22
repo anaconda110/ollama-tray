@@ -1,5 +1,14 @@
 const { contextBridge, ipcRenderer } = require('electron');
 
+// 详情窗初始标签：主进程在 did-finish-load 时推送，渲染层可能在之后才订阅，
+// 因此在 preload 侧缓存最后一次值并在订阅时回放，避免丢消息。
+let detailInitTab = null;
+const detailInitTabListeners = [];
+ipcRenderer.on('detail-init-tab', (_e, tab) => {
+  detailInitTab = tab;
+  for (const fn of detailInitTabListeners) fn(tab);
+});
+
 contextBridge.exposeInMainWorld('api', {
   onQuotaUpdate: (callback) => ipcRenderer.on('quota-update', (_e, data, lang) => callback(data, lang)),
   onQuotaError: (callback) => ipcRenderer.on('quota-error', (_e, code, lang) => callback(code, lang)),
@@ -7,6 +16,12 @@ contextBridge.exposeInMainWorld('api', {
   onLangChange: (callback) => ipcRenderer.on('quota-lang', (_e, lang) => callback(lang)),
   onSettingsInit: (callback) => ipcRenderer.on('settings-init', (_e, data) => callback(data)),
   onDetailUpdate: (callback) => ipcRenderer.on('detail-update', (_e, cost, logs) => callback(cost, logs)),
+  // 详情窗标签：初始标签 + 停留标签持久化
+  onDetailInitTab: (callback) => {
+    detailInitTabListeners.push(callback);
+    if (detailInitTab) callback(detailInitTab);
+  },
+  setDetailTab: (tab) => ipcRenderer.send('detail:set-tab', tab),
   getState: () => ipcRenderer.invoke('quota:state'),
   refresh: () => ipcRenderer.invoke('quota:refresh'),
   saveKey: (key) => ipcRenderer.invoke('settings:saveKey', key),

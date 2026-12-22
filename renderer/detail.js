@@ -17,7 +17,7 @@ const RANGE_BUTTONS = [
 // ─── 页面状态 ───
 const state = {
   range: '7d',          // 当前时间范围：24h / 7d / 30d
-  tab: 'dashboard',     // 当前标签：dashboard / logs
+  tab: 'dashboard',     // 当前标签：dashboard / logs / quota
   sortKey: 'tokens',    // 模型表排序键
   sortAsc: false,       // 排序方向
   view: null,           // buildView 产出的看板对象
@@ -34,7 +34,34 @@ const state = {
   refreshing: false,
   lastDashboardAt: 0,   // 上次看板数据时间，用于防抖重复请求
   lastRequestAt: 0,     // 上次发起看板请求的时间，用于忽略 detail-update 回声
+  dashboardStale: false, // 在额度标签期间看板数据可能过期，切回时补拉
+  quota: null,          // 最近一次拿到的 Ollama 额度快照
+  quotaError: null,     // 额度错误码（NO_KEY / KEY_INVALID / FAILED）
+  quotaAt: 0,           // 上次渲染额度的时间
+  quotaRefreshing: false,
+  booted: false,        // init 是否已跑完（用于延后应用托盘传来的初始标签）
+  newapiFootNote: '',   // NewAPI 侧页脚文本（额度标签会临时改写页脚，切回时恢复）
 };
+
+// 标签决策层（renderer/detail-tabs.js，纯函数；缺失时退回单标签行为）
+const DT = window.DetailTabs || {
+  normalizeTab: (t) => (t === 'logs' || t === 'quota' ? t : 'dashboard'),
+  planTabChange: (t) => ({
+    tab: t === 'logs' || t === 'quota' ? t : 'dashboard',
+    panels: { dashboard: t !== 'logs' && t !== 'quota', logs: t === 'logs', quota: t === 'quota' },
+    drawChart: t !== 'logs' && t !== 'quota',
+    loadLogs: false,
+    refreshQuota: t === 'quota',
+    rangeEnabled: t !== 'quota',
+    reloadDashboard: false,
+  }),
+  planRangeChange: (t) => ({ reloadDashboard: t !== 'quota', reloadLogs: t === 'logs', markStale: t === 'quota' }),
+  planReload: (t, loaded) => ({ reloadDashboard: t !== 'quota', reloadLogs: t === 'logs' && !!loaded, markStale: t === 'quota' }),
+  planTick: (t, loaded) => ({ reloadDashboard: t !== 'quota', reloadLogs: t === 'logs' && !!loaded, syncQuota: t === 'quota' }),
+};
+
+// 托盘「详情」打开时携带的初始标签；preload 会在订阅时回放已到达的值
+let initialTab = 'dashboard';
 
 // ─── 状态徽章 ───
 function setStatus(text, kind) {
@@ -145,6 +172,244 @@ function renderRemaining(user) {
   el.title = r.title;
 }
 
+// ─── Ollama 额度（与托盘弹窗同源，渲染口径对齐 renderer/popup.js）───
+let quotaTick = null;
+
+function setQuotaStatus(text, kind) {
+  const badge = $('qStatusBadge');
+  const txt = $('qStatusText');
+  if (badge) {
+    badge.classList.remove('warn', 'error');
+    if (kind === 'warn') badge.classList.add('warn');
+    if (kind === 'error') badge.classList.add('error');
+  }
+  if (txt) txt.textContent = text;
+}
+
+// 倒计时：d h m，与弹窗一致（不足 1 分钟显示「已可重置」）
+function fmtRemain(ms) {
+  if (ms <= 0) return '已可重置';
+  const d = Math.floor(ms / 86_400_000);
+  const h = Math.floor((ms % 86_400_000) / 3_600_000);
+  const m = Math.floor((ms % 3_600_000) / 60_000);
+  if (d >= 1) return `${d}d${h}h${m}m`;
+  if (h >= 1) return `${h}h${m}m`;
+  return `${m}m`;
+}
+
+function quotaResetText(iso) {
+  const t = iso ? new Date(iso).getTime() : NaN;
+  if (!isFinite(t)) return '--';
+  return fmtRemain(t - Date.now());
+}
+
+function renderQuotaResetText() {
+  const q = state.quota;
+  if (!q || (q.mode === 'credit' && q.monthly)) return;
+  const a = $('qReset5h');
+  const b = $('qResetWeek');
+  if (a) a.textContent = quotaResetText(q.five_hour && q.five_hour.reset_at);
+  if (b) b.textContent = quotaResetText(q.weekly && q.weekly.reset_at);
+}
+
+function startQuotaTick() {
+  stopQuotaTick();
+  renderQuotaResetText();
+  quotaTick = setInterval(renderQuotaResetText, 1000);
+}
+
+function stopQuotaTick() {
+  if (quotaTick) clearInterval(quotaTick);
+  quotaTick = null;
+}
+
+// 渲染额度卡：结构对齐 popup.js（session-weekly 与 credit 两种模式）
+function renderQuota(d) {
+  if (!d) return;
+  state.quota = d;
+  state.quotaError = null;
+  state.quotaAt = Date.now();
+
+  const credit = d.mode === 'credit' && !!d.monthly;
+  const p5 = $('qPct5h');
+  const pw = $('qPctWeek');
+  const f5 = $('qFill5h');
+  const fw = $('qFillWeek');
+  const hero = $('qHeroNum');
+  const label = $('qHeroLabel');
+  const plan = $('qPlanLabel');
+  const row5 = $('qRow5h');
+  const rowW = $('qRowWeek');
+  const row5r = $('qRow5hReset');
+  const rowWr = $('qRowWeekReset');
+
+  if (credit) {
+    const used = Number(d.monthly.used_pct) || 0;
+    const bal = d.monthly.balance_usd;
+    const allow = d.monthly.allowance_usd;
+    if (hero) hero.textContent = String(used);
+    if (label) label.textContent = '本期已用';
+    if (plan) { plan.textContent = ''; plan.style.display = 'none'; }
+    if ($('qLabel5h')) $('qLabel5h').textContent = '本期已用';
+    if (p5) p5.textContent = `${used}%`;
+    if (f5) f5.style.width = `${used}%`;
+    if ($('qReset5h')) $('qReset5h').textContent = d.monthly.reset_at ? `重置 ${fmtResetDate(d.monthly.reset_at)}` : '--';
+    if ($('qReset5hSuffix')) $('qReset5hSuffix').textContent = '';
+    if ($('qLabelWeek')) $('qLabelWeek').textContent = '剩余';
+    if (pw) {
+      pw.textContent = bal != null && allow != null ? `$${bal.toFixed(2)} / $${allow.toFixed(2)}`
+        : bal != null ? `$${bal.toFixed(2)}` : '';
+      pw.classList.remove('warn');
+    }
+    if (fw) fw.style.width = allow > 0 && bal != null
+      ? `${Math.min(100, Math.max(0, Math.round((bal / allow) * 100)))}%` : '0%';
+    if ($('qResetWeek')) $('qResetWeek').parentElement.style.visibility = 'hidden';
+    if (row5) row5.textContent = `${used}%`;
+    if (rowW) rowW.textContent = bal != null ? `$${bal.toFixed(2)}` : '–';
+    if (row5r) row5r.textContent = d.monthly.reset_at ? fmtResetDate(d.monthly.reset_at) : '–';
+    if (rowWr) rowWr.textContent = allow != null ? `/ $${allow.toFixed(2)}` : '–';
+    setQuotaStatus(used >= 90 ? '即将用尽' : used >= 70 ? '紧张' : '正常',
+      used >= 70 ? 'warn' : '');
+  } else {
+    const five = d.five_hour || {};
+    const week = d.weekly || {};
+    const pct5 = Number(five.used_pct) || 0;
+    const pctW = Number(week.used_pct) || 0;
+    const planName = String(d.plan || '').trim();
+    if (hero) hero.textContent = String(pct5);
+    if (label) label.textContent = planName ? '5h 已用 ·' : '5h 已用';
+    if (plan) {
+      plan.textContent = planName;
+      plan.style.display = planName ? '' : 'none';
+    }
+    if ($('qLabel5h')) $('qLabel5h').textContent = '5h';
+    if ($('qLabelWeek')) $('qLabelWeek').textContent = '每周';
+    if (p5) p5.textContent = `${pct5}%`;
+    if (f5) f5.style.width = `${pct5}%`;
+    if (pw) {
+      pw.textContent = `${pctW}%`;
+      pw.classList.toggle('warn', pctW >= 70);
+    }
+    if (fw) fw.style.width = `${pctW}%`;
+    if ($('qReset5hSuffix')) $('qReset5hSuffix').textContent = '后重置';
+    if ($('qResetWeekSuffix')) $('qResetWeekSuffix').textContent = '后重置';
+    if ($('qResetWeek')) $('qResetWeek').parentElement.style.visibility = '';
+    if (row5) row5.textContent = `${pct5}%`;
+    if (rowW) rowW.textContent = `${pctW}%`;
+    if (row5r) row5r.textContent = `${Math.max(0, 100 - pct5)}% · ${quotaResetText(five.reset_at)}`;
+    if (rowWr) rowWr.textContent = `${Math.max(0, 100 - pctW)}% · ${quotaResetText(week.reset_at)}`;
+    const status = pctW >= 90 ? '即将用尽' : pctW >= 70 ? '紧张' : '正常';
+    setQuotaStatus(status, pctW >= 70 ? 'warn' : '');
+  }
+
+  const req = typeof d.requests24h === 'number' ? d.requests24h : null;
+  const reqEl = $('qReq24h');
+  if (reqEl) reqEl.textContent = req != null ? `24h 请求 ${req}` : '';
+  const upd = $('qUpdated');
+  if (upd) {
+    const at = new Date(d.updated_at);
+    const time = isNaN(at.getTime()) ? '--' : `${pad2(at.getHours())}:${pad2(at.getMinutes())}:${pad2(at.getSeconds())}`;
+    upd.textContent = `更新于 ${time}`;
+  }
+
+  // 对照表里的 NewAPI 钱包行（额度标签不依赖看板是否加载过）
+  const remain = $('qRowRemain');
+  if (remain) {
+    const fmt = window.QuotaFormat;
+    if (state.user && fmt) {
+      const r = fmt.formatRemaining(state.user.quota, state.user.usedQuota);
+      remain.textContent = r.text;
+      remain.title = r.title;
+    } else {
+      remain.textContent = '–';
+    }
+  }
+
+  startQuotaTick();
+}
+
+function renderQuotaError(code) {
+  state.quotaError = code == null ? 'FAILED' : String(code);
+  state.quotaAt = Date.now();
+  stopQuotaTick();
+  if ($('qHeroNum')) $('qHeroNum').textContent = '–';
+  if ($('qPlanLabel')) { $('qPlanLabel').textContent = ''; $('qPlanLabel').style.display = 'none'; }
+  if ($('qHeroLabel')) $('qHeroLabel').textContent = '5h 已用';
+  if ($('qLabel5h')) $('qLabel5h').textContent = '5h';
+  if ($('qLabelWeek')) $('qLabelWeek').textContent = '每周';
+  if ($('qPct5h')) $('qPct5h').textContent = '–';
+  if ($('qPctWeek')) { $('qPctWeek').textContent = '–'; $('qPctWeek').classList.remove('warn'); }
+  if ($('qFill5h')) $('qFill5h').style.width = '0%';
+  if ($('qFillWeek')) $('qFillWeek').style.width = '0%';
+  if ($('qReset5h')) $('qReset5h').textContent = '--';
+  if ($('qResetWeek')) { $('qResetWeek').textContent = '--'; $('qResetWeek').parentElement.style.visibility = ''; }
+  if ($('qReset5hSuffix')) $('qReset5hSuffix').textContent = '后重置';
+  if ($('qResetWeekSuffix')) $('qResetWeekSuffix').textContent = '后重置';
+  if ($('qRow5h')) $('qRow5h').textContent = '–';
+  if ($('qRowWeek')) $('qRowWeek').textContent = '–';
+  if ($('qRow5hReset')) $('qRow5hReset').textContent = '–';
+  if ($('qRowWeekReset')) $('qRowWeekReset').textContent = '–';
+  if ($('qReq24h')) $('qReq24h').textContent = '';
+
+  const c = state.quotaError;
+  if (c === 'NO_KEY') {
+    setQuotaStatus('未配置 Key', 'warn');
+    if ($('qUpdated')) $('qUpdated').textContent = '请先设置 API Key';
+  } else if (c === 'KEY_INVALID') {
+    setQuotaStatus('Key 无效或过期', 'error');
+    if ($('qUpdated')) $('qUpdated').textContent = 'Key 无效或过期';
+  } else {
+    setQuotaStatus('获取失败', 'error');
+    if ($('qUpdated')) $('qUpdated').textContent = `获取失败（${c}）`;
+  }
+}
+
+// 读取主进程已有额度状态（quota:state 会等待在途刷新，不额外打网络）
+async function syncQuota() {
+  const api = window.api || {};
+  if (typeof api.getState !== 'function') {
+    renderQuotaError('NO_KEY');
+    return;
+  }
+  try {
+    const st = await api.getState();
+    if (st && st.quota) renderQuota(st.quota);
+    else renderQuotaError((st && st.error) || 'NO_KEY');
+  } catch (e) {
+    renderQuotaError((e && e.message) || 'FAILED');
+  }
+}
+
+// 用户主动刷新：强制拉一次（跳过主进程退避），结果同时会经 quota-update 推送回来
+async function onQuotaRefresh() {
+  if (state.quotaRefreshing) return;
+  const api = window.api || {};
+  if (typeof api.refresh !== 'function') {
+    renderQuotaError('NO_KEY');
+    return;
+  }
+  state.quotaRefreshing = true;
+  const btn = $('qRefreshBtn');
+  if (btn) { btn.disabled = true; btn.textContent = '刷新中…'; }
+  try {
+    const r = await api.refresh();
+    if (r && r.quota) renderQuota(r.quota);
+    else if (r && r.error) renderQuotaError(r.error);
+    else await syncQuota();
+  } catch (e) {
+    renderQuotaError((e && e.message) || 'FAILED');
+  } finally {
+    state.quotaRefreshing = false;
+    if (btn) { btn.disabled = false; btn.textContent = '刷新额度'; }
+  }
+}
+
+function updateQuotaFootNote() {
+  const note = $('footNote');
+  if (!note) return;
+  const at = state.quotaAt ? fmtClock(state.quotaAt) : '--';
+  note.textContent = `数据源：Ollama /api/balance（与托盘弹窗同源）· 更新于 ${at}`;
+}
 // ─── 模型表 ───
 function compareModels(a, b) {
   const key = state.sortKey;
@@ -657,34 +922,39 @@ function loadDashboard(range) {
   return p;
 }
 
-function updateFootNote(view) {
+// NewAPI 侧页脚：单独记录，额度标签临时改写页脚后切回能恢复原文
+function setNewapiFootNote(text) {
+  state.newapiFootNote = String(text == null ? '' : text);
   const note = $('footNote');
-  if (!note) return;
+  if (note) note.textContent = state.newapiFootNote;
+}
+
+function updateFootNote(view) {
+  if (!$('footNote')) return;
   const label = (RANGES[view.range] && RANGES[view.range].label) || view.range || '';
   const when = view.generatedAt ? new Date(view.generatedAt) : new Date();
   let text = `数据源：NewAPI 全局数据看板 · 区间：${label} · 更新于 ${fmtClock(when.getTime())}`;
   if (state.user && state.user.username) {
     text += ` · 账号：${state.user.username}`;
   }
-  note.textContent = text;
+  setNewapiFootNote(text);
 }
 
 // ─── 错误处理 ───
 function handleError(code) {
   const c = code == null ? '' : String(code);
-  const note = $('footNote');
   if (c === 'NO_NEWAPI' || c === 'NO_CONFIG') {
     setStatus('未配置 NewAPI 凭证', 'warn');
-    if (note) note.textContent = '未配置 NewAPI 凭证：请到「设置」页填写 NewAPI 服务器地址、管理员账号与密码。';
+    setNewapiFootNote('未配置 NewAPI 凭证：请到「设置」页填写 NewAPI 服务器地址、管理员账号与密码。');
     return;
   }
   if (c.includes('AUTH_SESSION_LIMIT')) {
     setStatus('登录会话已达上限', 'error');
-    if (note) note.textContent = 'NewAPI 活跃登录会话已达上限：请到 NewAPI 网页端「登录会话」撤销其他会话（或重置密码），再点刷新。';
+    setNewapiFootNote('NewAPI 活跃登录会话已达上限：请到 NewAPI 网页端「登录会话」撤销其他会话（或重置密码），再点刷新。');
     return;
   }
   setStatus(c ? `错误：${c}` : '获取失败', 'error');
-  if (note) note.textContent = `请求 NewAPI 失败（${c || '未知错误'}）。请检查网络与服务器地址后重试。`;
+  setNewapiFootNote(`请求 NewAPI 失败（${c || '未知错误'}）。请检查网络与服务器地址后重试。`);
 }
 
 // ─── 空状态 ───
@@ -703,26 +973,32 @@ function renderEmpty() {
 
 // ─── 时间范围 / 标签 ───
 function syncRangeButtons() {
+  // 额度标签不消费 NewAPI 时间范围：按钮置灰（保留占位，工具条不抖动）
+  const enabled = state.tab !== 'quota';
   for (const [id, range] of RANGE_BUTTONS) {
     const btn = $(id);
     if (!btn) continue;
     const on = range === state.range;
     btn.classList.toggle('active', on);
     btn.setAttribute('aria-pressed', on ? 'true' : 'false');
+    btn.disabled = !enabled;
   }
 }
 
 function setRange(range) {
   if (!RANGES[range]) return;
+  if (state.tab === 'quota') return; // 额度标签下按钮已禁用，双击/键盘误触直接忽略
   if (range === state.range) {
     syncRangeButtons();
     return;
   }
+  const plan = DT.planRangeChange(state.tab);
   state.range = range;
   state.logsLoaded = false; // 范围变了，日志需按新范围重拉
   syncRangeButtons();
-  void loadDashboard(range);
-  if (state.tab === 'logs') void loadLogs(1);
+  if (plan.markStale) state.dashboardStale = true;
+  if (plan.reloadDashboard) void loadDashboard(range);
+  if (plan.reloadLogs) void loadLogs(1);
 }
 
 function showPanel(el, visible) {
@@ -740,22 +1016,78 @@ function showPanel(el, visible) {
 }
 
 function setTab(tab) {
-  const next = tab === 'logs' ? 'logs' : 'dashboard';
+  const plan = DT.planTabChange(tab, {
+    logsLoaded: state.logsLoaded,
+    dashboardStale: state.dashboardStale,
+  });
+  const next = plan.tab;
+  const prev = state.tab;
   state.tab = next;
-  const tDash = $('tabDashboard');
-  const tLogs = $('tabLogs');
-  if (tDash) {
-    tDash.classList.toggle('active', next === 'dashboard');
-    tDash.setAttribute('aria-selected', next === 'dashboard' ? 'true' : 'false');
+
+  const tabs = { dashboard: $('tabDashboard'), logs: $('tabLogs'), quota: $('tabQuota') };
+  for (const [name, btn] of Object.entries(tabs)) {
+    if (!btn) continue;
+    const on = next === name;
+    btn.classList.toggle('active', on);
+    btn.setAttribute('aria-selected', on ? 'true' : 'false');
+    btn.tabIndex = on ? 0 : -1; // roving tabindex：Tab 键停在当前标签，方向键移动
   }
-  if (tLogs) {
-    tLogs.classList.toggle('active', next === 'logs');
-    tLogs.setAttribute('aria-selected', next === 'logs' ? 'true' : 'false');
+  showPanel($('panelDashboard'), plan.panels.dashboard);
+  showPanel($('panelLogs'), plan.panels.logs);
+  showPanel($('panelQuota'), plan.panels.quota);
+  // 总览卡是 NewAPI 口径：额度标签下隐藏，避免无关数字占屏
+  const summary = document.querySelector('.summary');
+  if (summary) summary.style.display = plan.panels.quota ? 'none' : '';
+
+  syncRangeButtons();
+  if (plan.drawChart) scheduleDraw(); // 面板隐藏时 canvas 尺寸为 0，切回需重绘
+  if (plan.loadLogs) void loadLogs(1);
+
+  if (plan.panels.quota) {
+    updateQuotaFootNote();
+    void syncQuota();
+    // 快照超过 30 秒：后台补拉一次，让数值与托盘弹窗同节奏
+    const at = state.quota && state.quota.updated_at ? new Date(state.quota.updated_at).getTime() : 0;
+    if (!at || Date.now() - at > 30_000) void onQuotaRefresh();
+  } else {
+    stopQuotaTick();
+    if (state.view) updateFootNote(state.view);
+    else if (state.newapiFootNote) setNewapiFootNote(state.newapiFootNote);
   }
-  showPanel($('panelDashboard'), next === 'dashboard');
-  showPanel($('panelLogs'), next === 'logs');
-  if (next === 'dashboard') scheduleDraw(); // 面板隐藏时 canvas 尺寸为 0，切回需重绘
-  if (next === 'logs' && !state.logsLoaded) void loadLogs(1);
+  if (plan.reloadDashboard) void loadDashboard(state.range);
+  if (plan.panels.dashboard) state.dashboardStale = false;
+
+  // 记住停留的标签，供托盘「详情」下次打开时定位
+  if (prev !== next && window.api && typeof window.api.setDetailTab === 'function') {
+    window.api.setDetailTab(next);
+  }
+}
+
+// 方向键在标签间移动（roving tabindex 配套；Enter/Space 由按钮原生处理）
+function onTabKeydown(e) {
+  const order = ['dashboard', 'logs', 'quota'];
+  const i = order.indexOf(state.tab);
+  if (i < 0) return;
+  let target = null;
+  if (e.key === 'ArrowRight') target = order[(i + 1) % order.length];
+  else if (e.key === 'ArrowLeft') target = order[(i - 1 + order.length) % order.length];
+  else if (e.key === 'Home') target = order[0];
+  else if (e.key === 'End') target = order[order.length - 1];
+  if (!target) return;
+  e.preventDefault();
+  setTab(target);
+  const btn = { dashboard: $('tabDashboard'), logs: $('tabLogs'), quota: $('tabQuota') }[target];
+  if (btn) btn.focus();
+}
+
+// Ctrl+Tab / Ctrl+Shift+Tab 循环切换（详情窗内全局生效）
+function onWindowKeydown(e) {
+  if (!e.ctrlKey || e.key !== 'Tab') return;
+  e.preventDefault();
+  const order = ['dashboard', 'logs', 'quota'];
+  const i = Math.max(0, order.indexOf(state.tab));
+  const step = e.shiftKey ? -1 : 1;
+  setTab(order[(i + step + order.length) % order.length]);
 }
 
 // ─── 刷新 ───
@@ -766,12 +1098,19 @@ function scheduleReload() {
   reloadTimer = setTimeout(() => {
     reloadTimer = null;
     if (Date.now() - state.lastDashboardAt < 1000) return; // 刚拉过，避免重复请求
-    void loadDashboard(state.range);
-    if (state.tab === 'logs' && state.logsLoaded) void loadLogs(state.logPage);
+    const plan = DT.planReload(state.tab, state.logsLoaded);
+    if (plan.markStale) state.dashboardStale = true;
+    if (plan.reloadDashboard) void loadDashboard(state.range);
+    if (plan.reloadLogs) void loadLogs(state.logPage);
   }, 200);
 }
 
 async function onRefresh() {
+  // 额度标签下顶部「刷新」只刷新额度，不去拉看不见的看板
+  if (state.tab === 'quota') {
+    await onQuotaRefresh();
+    return;
+  }
   if (state.refreshing) return;
   state.refreshing = true;
   setStatus('刷新中…');
@@ -805,8 +1144,10 @@ let autoRefresh = null;
 
 function tickRefresh() {
   if (document.hidden) return;
-  void loadDashboard(state.range);
-  if (state.tab === 'logs' && state.logsLoaded) void loadLogs(state.logPage);
+  const plan = DT.planTick(state.tab, state.logsLoaded);
+  if (plan.syncQuota) void syncQuota();
+  if (plan.reloadDashboard) void loadDashboard(state.range);
+  if (plan.reloadLogs) void loadLogs(state.logPage);
 }
 
 function startAutoRefresh() {
@@ -837,8 +1178,16 @@ function bindEvents() {
 
   const tDash = $('tabDashboard');
   const tLogs = $('tabLogs');
+  const tQuota = $('tabQuota');
   if (tDash) tDash.addEventListener('click', () => setTab('dashboard'));
   if (tLogs) tLogs.addEventListener('click', () => setTab('logs'));
+  if (tQuota) tQuota.addEventListener('click', () => setTab('quota'));
+  const tablist = $('detailTabs');
+  if (tablist) tablist.addEventListener('keydown', onTabKeydown);
+  window.addEventListener('keydown', onWindowKeydown);
+
+  const qBtn = $('qRefreshBtn');
+  if (qBtn) qBtn.addEventListener('click', () => void onQuotaRefresh());
 
   document.querySelectorAll('#modelTable thead th').forEach((th) => {
     if (!th.dataset.key) return;
@@ -883,6 +1232,30 @@ function bindEvents() {
     });
   }
 
+  // 额度推送：主进程 refreshQuota 成功后推 quota-update，失败推 quota-error
+  if (window.api && typeof window.api.onQuotaUpdate === 'function') {
+    window.api.onQuotaUpdate((data) => {
+      if (!data) return;
+      renderQuota(data);
+      if (state.tab === 'quota') updateQuotaFootNote();
+    });
+  }
+  if (window.api && typeof window.api.onQuotaError === 'function') {
+    window.api.onQuotaError((code) => {
+      renderQuotaError(code);
+      if (state.tab === 'quota') updateQuotaFootNote();
+    });
+  }
+
+  // 托盘「详情」带来的初始标签（窗口重开/重新聚焦时也会推送）
+  if (window.api && typeof window.api.onDetailInitTab === 'function') {
+    window.api.onDetailInitTab((tab) => {
+      const next = DT.normalizeTab(tab);
+      if (!state.booted) { initialTab = next; return; }
+      setTab(next);
+    });
+  }
+
   // 可见性：隐藏暂停定时器，回到前台立即刷新一次再恢复
   document.addEventListener('visibilitychange', () => {
     if (autoRefresh) autoRefresh.onVisibility(document.hidden);
@@ -892,17 +1265,29 @@ function bindEvents() {
 }
 
 // ─── 初始化 ───
+// 收尾：标记已启动；若停在额度标签，补渲染一次（拿到 NewAPI 钱包行）或补拉额度
+function finishBoot() {
+  state.booted = true;
+  if (state.tab === 'quota') {
+    if (state.quota) renderQuota(state.quota);
+    else void syncQuota();
+  }
+}
+
 async function init() {
   bindEvents();
+  const footEl = $('footNote');
+  state.newapiFootNote = footEl ? footEl.textContent : '';
   syncRangeButtons();
   syncSortHeaders();
   syncLogSortHeaders();
-  setTab('dashboard');
+  setTab(initialTab);
   renderEmpty();
 
   const statusFn = window.api && window.api.newapiStatus;
   if (typeof statusFn !== 'function') {
     handleError('NO_NEWAPI');
+    finishBoot();
     return;
   }
 
@@ -914,10 +1299,12 @@ async function init() {
   }
   if (!st) {
     handleError('FAILED');
+    finishBoot();
     return;
   }
   if (st.ok === false) {
     handleError(st.code || st.error || 'FAILED');
+    finishBoot(); // NewAPI 不可用不影响额度标签
     return;
   }
 
@@ -926,9 +1313,9 @@ async function init() {
   const cfg = st.config || {};
   if (!cfg.hasCreds) {
     setStatus('未配置 NewAPI 凭证', 'warn');
-    const note = $('footNote');
-    if (note) note.textContent = '未配置 NewAPI 凭证：请到「设置」页填写 NewAPI 服务器地址、管理员账号与密码。';
+    setNewapiFootNote('未配置 NewAPI 凭证：请到「设置」页填写 NewAPI 服务器地址、管理员账号与密码。');
     renderEmpty();
+    finishBoot();
     return;
   }
 
@@ -936,6 +1323,7 @@ async function init() {
   startAutoRefresh();
   // 若用户在状态请求返回前就切到了日志标签（已在加载中则不重复请求）
   if (state.tab === 'logs' && !state.logsLoaded && !state.logsLoading) void loadLogs(1);
+  finishBoot();
 }
 
 if (document.readyState === 'loading') {

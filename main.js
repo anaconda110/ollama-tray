@@ -6,6 +6,7 @@ const { fetchQuota, setSecureKey, getApiKey, initStore, setFetchImpl, validateAp
 const newapi = require('./lib/newapi');
 const newapiView = require('./lib/newapi-view');
 const historyLib = require('./lib/history');
+const detailTab = require('./lib/detail-tab');
 
 // 用 Chromium 网络栈替换 Node 全局 fetch：本机 Kaspersky TLS 拦截会让 Node 的 undici
 // fetch 对 api.ollama.com 间歇性抛 SELF_SIGNED_CERT_IN_CHAIN；net.fetch 走系统信任链，
@@ -54,6 +55,8 @@ const store = new Store({
     lastQuotaSnapshot: { type: 'object', default: {} },
     /** 额度告警状态（按周窗口 reset_at 去重，避免重复弹通知） */
     alertState: { type: 'object', default: {} },
+    /** 详情窗上次停留的标签（dashboard / logs / quota），托盘「详情」重开时定位 */
+    detailTab: { type: 'string', default: 'dashboard', enum: ['dashboard', 'logs', 'quota'] },
   },
 });
 
@@ -375,8 +378,9 @@ function buildTrayMenu() {
     { label: t('historyFile'), click: () => openHistoryFile() },
   ];
   // 数据看板属于可选功能：仅在配置了 NewAPI 凭证时显示入口
+  // 打开时定位到上次停留的标签（额度 Tab 不需要 NewAPI 凭证，但仍由本项承载）
   if (newapiConfig().hasCreds) {
-    items.push({ label: t('detail'), click: () => openDetail() });
+    items.push({ label: t('detail'), click: () => openDetail(detailTab.loadDetailTab(store)) });
   }
   items.push(
     { type: 'separator' },
@@ -687,11 +691,28 @@ function broadcastDetailUpdate(payload) {
   }
 }
 
+// 额度更新/失败后同步给详情窗（额度标签与托盘弹窗同源）
+function broadcastDetailQuota(channel, ...args) {
+  if (!detailWindow || detailWindow.isDestroyed()) return;
+  try {
+    detailWindow.webContents.send(channel, ...args);
+  } catch (e) {
+    log(`${channel} send failed: ${e && e.message || e}`);
+  }
+}
+
 // ─── 数据看板窗口 ──────────────────────────────────────
 let detailWindow = null;
 
-function openDetail() {
-  if (detailWindow) { detailWindow.show(); detailWindow.focus(); return; }
+// tab 缺省时读持久化的上次标签；显式传入则以其为准
+function openDetail(tab) {
+  const target = detailTab.normalizeDetailTab(tab || detailTab.loadDetailTab(store));
+  if (detailWindow && !detailWindow.isDestroyed()) {
+    detailWindow.show();
+    detailWindow.focus();
+    broadcastDetailQuota('detail-init-tab', target);
+    return;
+  }
   detailWindow = new BrowserWindow({
     width: 1000,
     height: 780,
@@ -702,6 +723,10 @@ function openDetail() {
     icon: nativeImage.createFromPath(path.join(__dirname, 'assets', 'ollama-icon.png')),
   });
   detailWindow.loadFile(path.join(__dirname, 'renderer', 'detail.html'));
+  // 页面加载完再推初始标签，避免渲染层还没订阅；preload 会缓存并在订阅时回放
+  detailWindow.webContents.on('did-finish-load', () => {
+    broadcastDetailQuota('detail-init-tab', target);
+  });
   detailWindow.once('ready-to-show', () => {
     detailWindow.show();
     // 初始数据由 detail.js 通过 newapiDashboard() 拉取，避免这里重复请求
@@ -740,6 +765,8 @@ function refreshQuota(force) {
       if (popupWindow && isPopupVisible) {
         popupWindow.webContents.send('quota-update', currentQuota, getLang());
       }
+      // 详情窗「额度」标签与弹窗同源：打开着就一起刷新
+      broadcastDetailQuota('quota-update', currentQuota, getLang());
       return { ok: true, quota: currentQuota, error: null };
     } catch (e) {
       console.error('刷新配额失败:', e);
@@ -754,6 +781,7 @@ function refreshQuota(force) {
       if (popupWindow && isPopupVisible) {
         popupWindow.webContents.send('quota-error', code, getLang());
       }
+      broadcastDetailQuota('quota-error', code, getLang());
       return { ok: false, quota: currentQuota, error: code };
     }
   })().finally(() => { refreshPromise = null; });
@@ -800,6 +828,7 @@ ipcMain.handle('settings:clearKey', async () => {
   if (popupWindow && isPopupVisible) {
     popupWindow.webContents.send('quota-error', 'NO_KEY', getLang());
   }
+  broadcastDetailQuota('quota-error', 'NO_KEY', getLang());
   return { ok: true, hasKey: !!getApiKey() };
 });
 ipcMain.handle('settings:hasKey', async () => ({ hasKey: !!getApiKey() }));
@@ -898,6 +927,11 @@ ipcMain.handle('history:load', async (_e, range) => loadHistoryView(range));
 // 兼容旧渲染层：detail:refresh 返回默认 7d 看板视图
 ipcMain.handle('detail:refresh', async () => dashboardResult('7d'));
 ipcMain.handle('detail:open', async () => { openDetail(); return { ok: true }; });
+// 详情窗切换标签后持久化，供托盘「详情」下次打开定位；只接受详情窗自己的发送方
+ipcMain.on('detail:set-tab', (e, tab) => {
+  if (!detailWindow || detailWindow.isDestroyed() || e.sender !== detailWindow.webContents) return;
+  detailTab.saveDetailTab(store, tab);
+});
 
 // ─── 生命周期 ──────────────────────────────────────────
 // 单实例锁：避免重复打开多个托盘图标
