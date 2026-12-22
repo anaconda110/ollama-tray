@@ -12,6 +12,9 @@
   - 登录会话按响应里的 `access_expires_at` 缓存（v1.0 的 `access_token` 仅 15 分钟有效），401 时自动重登一次并共享并发登录，避免触发 NewAPI 的 429 登录限流；登录失败时对「已开启二次验证」和「旧版 v0.9」给出明确提示而非静默失败。
   - 新增 `scripts/probe-newapi.js`，用已保存的凭证验证登录 → 用户 → 看板 → 日志 → 统计整条链路。
 
+### 修复
+- **内网明文 http 不再每次保存都弹确认框**：NewAPI 地址指向 RFC1918（`10/8`、`172.16/12`、`192.168/16`）、回环 `127/8`、链路本地 `169.254/16`（及 `localhost`、IPv6 `::1` / `fc00::/7` / `fe80::/10`）时，明文 http 直接放行，不再要求 `allowInsecure` 确认、也不再弹「仍要使用明文 http」对话框；公网 http（如 `http://8.8.8.8:3000`）仍然默认拒绝并需要显式确认，https 行为不变。判定统一收在 `lib/newapi.js` 的 `isPrivateHost` / `needsInsecureConfirmation`，`main.js` 的保存与启动路径共用同一判据。
+
 ### 移除
 - 消耗明细的历史落盘（`cost-detail-history.jsonl`）、详情页「历史文件」按钮及对应的 `detail:openHistory` IPC。
 
