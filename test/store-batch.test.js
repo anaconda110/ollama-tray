@@ -3,7 +3,7 @@ const fs = require('fs');
 const os = require('os');
 const path = require('path');
 const { createRequire } = require('module');
-const { deepEqual, writeIfChanged, writeBatch, buildSnapshot } = require('../lib/store-batch');
+const { deepEqual, writeIfChanged, writeBatch } = require('../lib/store-batch');
 
 // ─── 假 store：语义与 electron-store 一致（set(string|object)），记录每次落盘 ───
 // 对象形式只记一次写：真实 conf 在对象形式下逐键改内存、循环结束才 _write 一次。
@@ -62,72 +62,34 @@ assert.strictEqual(writeBatch(s2, {}), 0);
 assert.strictEqual(writeBatch(s2, null), 0);
 assert.strictEqual(s2.writes.length, 1);
 
-// ─── buildSnapshot：内容变化才落盘，ts 记为变化时刻 ─────────
-const quotaA = {
-  five_hour: { used_pct: 4, reset_at: '2026-12-22T10:00:00.000Z', resetSource: 'api' },
-  weekly: { used_pct: 56, reset_at: '2026-12-28T00:00:00.000Z', resetSource: 'api' },
-};
-const s3 = createFakeStore();
-const snap1 = buildSnapshot(s3, quotaA, 1_700_000_000_000);
-assert.deepStrictEqual(snap1, { ...quotaA, ts: 1_700_000_000_000 });
-writeBatch(s3, { lastQuotaSnapshot: snap1 });
-
-const snap2 = buildSnapshot(s3, quotaA, 1_700_000_060_000);
-assert.strictEqual(snap2, null, '只有 ts 不同：快照不重写');
-
-const quotaB = {
-  ...quotaA,
-  five_hour: { ...quotaA.five_hour, used_pct: 9 },
-};
-const snap3 = buildSnapshot(s3, quotaB, 1_700_000_120_000);
-assert.deepStrictEqual(snap3, { ...quotaB, ts: 1_700_000_120_000 }, 'usage 变化：ts 更新为本次变化时刻');
-
-// 默认值 {} 不能被当成「已采样」
-assert.deepStrictEqual(
-  buildSnapshot(createFakeStore({ lastQuotaSnapshot: {} }), quotaA, 42),
-  { ...quotaA, ts: 42 },
-);
-
-// ─── 一轮刷新 = 锚点 + 快照合并成一次写（P5 验收）─────────────
-// 复现 main.js refreshQuota 的新路径：applyFixedResetAnchor 只算锚点，
-// buildSnapshot 决定快照，writeBatch 比较后合并落盘。
-function simulateRefresh(store, { quota, sessionAnchorMs, weeklyAnchorMs, nowMs }) {
-  const updates = { sessionAnchorMs, weeklyAnchorMs };
-  const snapshot = buildSnapshot(store, quota, nowMs);
-  if (snapshot) updates.lastQuotaSnapshot = snapshot;
-  return writeBatch(store, updates);
+// ─── 一轮刷新 = 锚点合并成一次写（P5 验收）─────────────
+// 复现 main.js refreshQuota 的路径：applyFixedResetAnchor 只算锚点，writeBatch 比较后合并落盘。
+// usage 快照（只写不读）已删除，刷新周期里只剩两个锚点键。
+function simulateRefresh(store, { sessionAnchorMs, weeklyAnchorMs }) {
+  return writeBatch(store, { sessionAnchorMs, weeklyAnchorMs });
 }
 
 const s4 = createFakeStore();
-const t0 = 1_700_000_000_000;
 
-// 第 1 轮：锚点与快照都要写 -> 1 次落盘（旧实现是 3 次：session、weekly、snapshot）
+// 第 1 轮：两个锚点都变 -> 1 次落盘（旧实现是每键一次全量写）
 assert.strictEqual(simulateRefresh(s4, {
-  quota: quotaA, sessionAnchorMs: 1_700_010_800_000, weeklyAnchorMs: 1_700_006_400_000, nowMs: t0,
-}), 3);
+  sessionAnchorMs: 1_700_010_800_000, weeklyAnchorMs: 1_700_006_400_000,
+}), 2);
 assert.strictEqual(s4.writes.length, 1);
-assert.deepStrictEqual(s4.writes[0].sort(), ['lastQuotaSnapshot', 'sessionAnchorMs', 'weeklyAnchorMs']);
+assert.deepStrictEqual(s4.writes[0].sort(), ['sessionAnchorMs', 'weeklyAnchorMs']);
 
 // 第 2 轮：同一份数据（api 权威 resets_at 稳定）-> 0 次落盘
 assert.strictEqual(simulateRefresh(s4, {
-  quota: { ...quotaA },
-  sessionAnchorMs: 1_700_010_800_000,
-  weeklyAnchorMs: 1_700_006_400_000,
-  nowMs: t0 + 60_000,
+  sessionAnchorMs: 1_700_010_800_000, weeklyAnchorMs: 1_700_006_400_000,
 }), 0);
 assert.strictEqual(s4.writes.length, 1);
 
-// 第 3 轮：只有 usage 变了 -> 1 次落盘，且只带 lastQuotaSnapshot
+// 第 3 轮：只有 5h 锚点变了 -> 1 次落盘，且只带 sessionAnchorMs
 assert.strictEqual(simulateRefresh(s4, {
-  quota: quotaB, sessionAnchorMs: 1_700_010_800_000, weeklyAnchorMs: 1_700_006_400_000, nowMs: t0 + 120_000,
+  sessionAnchorMs: 1_700_019_600_000, weeklyAnchorMs: 1_700_006_400_000,
 }), 1);
 assert.strictEqual(s4.writes.length, 2);
-assert.deepStrictEqual(s4.writes[1], ['lastQuotaSnapshot']);
-assert.strictEqual(s4.data.lastQuotaSnapshot.ts, t0 + 120_000);
-
-// 三轮合计 2 次写；旧路径（3 键 × 3 轮）是 9 次
-const oldPathWrites = 3 * 3;
-assert.ok(s4.writes.length <= oldPathWrites);
+assert.deepStrictEqual(s4.writes[1], ['sessionAnchorMs']);
 
 // ─── 真实 conf（electron-store 的引擎）验证「对象形式 = 一次 _write」──
 const Conf = createRequire(require.resolve('electron-store'))('conf');
@@ -140,30 +102,18 @@ try {
     return Conf.prototype._write.call(this, value);
   };
 
-  const quota = {
-    five_hour: { used_pct: 12, reset_at: '2026-12-22T15:00:00.000Z', resetSource: 'api' },
-    weekly: { used_pct: 34, reset_at: '2026-12-28T00:00:00.000Z', resetSource: 'api' },
-  };
-  const nowMs = 1_700_000_000_000;
-  const firstSnap = buildSnapshot(real, quota, nowMs);
-  assert.ok(firstSnap, '空 store 首次刷新必须生成快照');
   const written = writeBatch(real, {
     sessionAnchorMs: 1_700_010_800_000,
     weeklyAnchorMs: 1_700_006_400_000,
-    lastQuotaSnapshot: firstSnap,
   });
-  assert.strictEqual(written, 3);
+  assert.strictEqual(written, 2);
   assert.strictEqual(diskWrites, 1, 'store.set(object) 只触发一次原子写');
 
   const onDisk = JSON.parse(fs.readFileSync(real.path, 'utf8'));
   assert.strictEqual(onDisk.sessionAnchorMs, 1_700_010_800_000);
   assert.strictEqual(onDisk.weeklyAnchorMs, 1_700_006_400_000);
-  assert.strictEqual(onDisk.lastQuotaSnapshot.ts, nowMs);
-  assert.strictEqual(onDisk.lastQuotaSnapshot.five_hour.used_pct, 12);
 
-  // 第二轮同样的数据：不碰磁盘（快照为 null 表示不更新，不能把 null 写进去）
-  const nextSnap = buildSnapshot(real, quota, nowMs + 60_000);
-  assert.strictEqual(nextSnap, null);
+  // 第二轮同样的锚点：不碰磁盘
   assert.strictEqual(writeBatch(real, {
     sessionAnchorMs: 1_700_010_800_000,
     weeklyAnchorMs: 1_700_006_400_000,

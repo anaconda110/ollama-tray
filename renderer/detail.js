@@ -1149,9 +1149,26 @@ async function onRefresh() {
 }
 
 // ─── 自动刷新 ───
-// 默认 60 秒；窗口隐藏时暂停，回到前台立即刷新一次再恢复；窗口关闭时清理。
-const AUTO_REFRESH_MS = 60 * 1000;
+// 间隔来自设置页 prefs.refreshInterval（默认 60 秒，下限 10 秒）；
+// 窗口隐藏时暂停，回到前台立即刷新一次再恢复；窗口关闭时清理。
+const DEFAULT_AUTO_REFRESH_SEC = 60;
+const MIN_AUTO_REFRESH_SEC = 10;
+let autoRefreshSec = DEFAULT_AUTO_REFRESH_SEC;
 let autoRefresh = null;
+
+// 设置页改了刷新间隔：换算成秒；已在跑且值变了就按新周期重启（stop -> start）
+function applyRefreshInterval(sec) {
+  const n = Math.round(Number(sec));
+  const next = Number.isFinite(n) && n > 0
+    ? Math.max(MIN_AUTO_REFRESH_SEC, n)
+    : DEFAULT_AUTO_REFRESH_SEC;
+  if (next === autoRefreshSec) return;
+  autoRefreshSec = next;
+  if (autoRefresh) {
+    stopAutoRefresh();
+    startAutoRefresh();
+  }
+}
 
 function tickRefresh() {
   if (document.hidden) return;
@@ -1165,7 +1182,7 @@ function startAutoRefresh() {
   const mod = window.AutoRefresh;
   if (!mod || autoRefresh) return;
   autoRefresh = mod.createAutoRefresh({
-    intervalMs: AUTO_REFRESH_MS,
+    intervalMs: autoRefreshSec * 1000,
     onTick: tickRefresh,
     setIntervalFn: (fn, ms) => window.setInterval(fn, ms),
     clearIntervalFn: (id) => window.clearInterval(id),
@@ -1174,7 +1191,10 @@ function startAutoRefresh() {
 }
 
 function stopAutoRefresh() {
-  if (autoRefresh) autoRefresh.stop();
+  if (autoRefresh) {
+    autoRefresh.stop();
+    autoRefresh = null;
+  }
 }
 
 // ─── 事件绑定 ───
@@ -1267,6 +1287,13 @@ function bindEvents() {
     });
   }
 
+  // 设置页保存后广播新的刷新间隔（先订阅再读初值，避免两次读取之间丢消息）
+  if (window.api && typeof window.api.onPrefsChanged === 'function') {
+    window.api.onPrefsChanged((prefs) => {
+      applyRefreshInterval(prefs && prefs.refreshInterval);
+    });
+  }
+
   // 可见性：隐藏暂停定时器，回到前台立即刷新一次再恢复
   document.addEventListener('visibilitychange', () => {
     if (autoRefresh) autoRefresh.onVisibility(document.hidden);
@@ -1291,6 +1318,14 @@ function finishBoot() {
 
 async function init() {
   bindEvents();
+  // 自动刷新间隔取自设置页偏好（settings:getPrefs，无新 IPC）；取不到按默认 60 秒
+  const prefsFn = window.api && window.api.getPrefs;
+  if (typeof prefsFn === 'function') {
+    try {
+      const prefs = await prefsFn();
+      applyRefreshInterval(prefs && prefs.refreshInterval);
+    } catch (_) { /* 用默认间隔 */ }
+  }
   const footEl = $('footNote');
   state.newapiFootNote = footEl ? footEl.textContent : '';
   syncRangeButtons();

@@ -1,4 +1,6 @@
 const assert = require('assert');
+const fs = require('fs');
+const path = require('path');
 
 const { formatRemaining, QUOTA_PER_DOLLAR } = require('../renderer/quota-format');
 const { createAutoRefresh, DEFAULT_INTERVAL_MS } = require('../renderer/auto-refresh');
@@ -74,6 +76,25 @@ function run() {
 
   // 缺少注入依赖时报错
   assert.throws(() => createAutoRefresh({ onTick: () => {} }), /setIntervalFn/);
+
+  // ─── 看板刷新间隔来自设置页偏好（#2）──────────────────
+  {
+    const root = path.join(__dirname, '..');
+    const detailSrc = fs.readFileSync(path.join(root, 'renderer', 'detail.js'), 'utf8');
+    assert.ok(!detailSrc.includes('60 * 1000'), 'detail.js 不再写死 60 秒');
+    assert.ok(detailSrc.includes('window.api.getPrefs'), 'init 读 settings:getPrefs 取初值');
+    assert.ok(detailSrc.includes('prefs.refreshInterval'), '间隔取 prefs.refreshInterval');
+    assert.ok(detailSrc.includes('onPrefsChanged'), '订阅 prefs-changed');
+    assert.ok(detailSrc.includes('intervalMs: autoRefreshSec * 1000'), '定时器使用变量间隔');
+    assert.ok(/applyRefreshInterval[\s\S]{0,300}stopAutoRefresh\(\);[\s\S]{0,80}startAutoRefresh\(\);/.test(detailSrc),
+      '收到新间隔后 stop 再 start');
+
+    const preloadSrc = fs.readFileSync(path.join(root, 'preload.js'), 'utf8');
+    assert.ok(preloadSrc.includes("ipcRenderer.on('prefs-changed'"), 'preload 暴露 onPrefsChanged');
+
+    const mainSrc = fs.readFileSync(path.join(root, 'main.js'), 'utf8');
+    assert.ok(mainSrc.includes("broadcastDetailQuota('prefs-changed'"), 'settings:savePrefs 广播 prefs-changed');
+  }
 
   console.log('✅ detail UI tests passed');
 }
