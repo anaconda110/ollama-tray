@@ -65,7 +65,7 @@ function run() {
   );
 
   const empty = newapi.inspectEndpoint('');
-  assert.deepStrictEqual(empty, { ok: true, url: '', scheme: '', origin: '', insecure: false });
+  assert.deepStrictEqual(empty, { ok: true, url: '', scheme: '', origin: '', insecure: false, privateHost: false });
 
   const ftp = newapi.inspectEndpoint('ftp://newapi.example.com');
   assert.strictEqual(ftp.ok, false);
@@ -91,6 +91,62 @@ function run() {
 
   expectThrowsCode(() => newapi.setEndpoint('ftp://a.example.com'), 'UNSUPPORTED_SCHEME');
 
+  // ─── Item 82：内网明文 http 免确认（三分支）─────────────
+  // 分支 1：RFC1918 / 127/8 / 169.254/16 不传 allowInsecure 也放行
+  const privCases = [
+    'http://10.0.0.5:3000',
+    'http://172.16.0.1:3000',
+    'http://172.31.255.254:3000',
+    'http://192.168.6.229:3000',
+    'http://127.0.0.1:3000',
+    'http://169.254.10.20:3000',
+    'http://localhost:3000',
+    'http://[::1]:3000',
+  ];
+  for (const u of privCases) {
+    const ep = newapi.inspectEndpoint(u);
+    assert.strictEqual(ep.ok, true, `${u} 应合法`);
+    assert.strictEqual(ep.insecure, true, `${u} 仍是明文 http`);
+    assert.strictEqual(ep.privateHost, true, `${u} 应判定为内网`);
+    assert.strictEqual(newapi.needsInsecureConfirmation(ep, ''), false, `${u} 内网不需要确认`);
+    newapi.setEndpoint(u); // 不传 allowInsecure，不得抛 INSECURE_ENDPOINT
+    assert.strictEqual(newapi.getEndpoint(), u, `${u} 免确认放行`);
+  }
+
+  // 网段边界与公网地址：仍然默认拒绝
+  const publicCases = [
+    'http://8.8.8.8:3000',
+    'http://172.15.0.1:3000',
+    'http://172.32.0.1:3000',
+    'http://192.169.0.1:3000',
+    'http://11.0.0.1:3000',
+    'http://169.255.0.1:3000',
+    'http://a.example.com:3000',
+  ];
+  for (const u of publicCases) {
+    const ep = newapi.inspectEndpoint(u);
+    assert.strictEqual(ep.privateHost, false, `${u} 应判定为公网`);
+    assert.strictEqual(newapi.needsInsecureConfirmation(ep, ''), true, `${u} 公网需要确认`);
+    expectThrowsCode(() => newapi.setEndpoint(u), 'INSECURE_ENDPOINT', `${u} 仍拒绝明文 http`);
+  }
+  // 已确认过的公网 origin 不再需要确认；确认只对同源生效
+  assert.strictEqual(
+    newapi.needsInsecureConfirmation(newapi.inspectEndpoint('http://a.example.com:3000'), 'http://a.example.com:3000'),
+    false,
+    '同源确认后不再要求确认'
+  );
+
+  // 分支 3：https 行为不变（内网地址走 https 时 insecure=false，无需任何确认）
+  for (const u of ['https://192.168.6.229:3000', 'https://a.example.com']) {
+    const ep = newapi.inspectEndpoint(u);
+    assert.strictEqual(ep.insecure, false, `${u} 不是明文 http`);
+    assert.strictEqual(newapi.needsInsecureConfirmation(ep, ''), false, `${u} 不需要确认`);
+    newapi.setEndpoint(u);
+    assert.strictEqual(newapi.getEndpoint(), u);
+  }
+
+  // login(url) 的同一套判定在下面的异步块里验证（内网 http 会真的发出请求）
+
   // login 的 url 参数走同一套校验：明文 http 在发请求之前就被拦下
   let fetchCalled = false;
   const origFetch = global.fetch;
@@ -103,6 +159,17 @@ function run() {
         'login(url) 默认拒绝明文 http'
       );
       assert.strictEqual(fetchCalled, false, '被拒的登录没有发出网络请求');
+
+      // Item 82：内网明文 http 的 login(url) 不被端点策略拦下，失败只来自网络
+      let privFetchCalled = 0;
+      global.fetch = async () => { privFetchCalled++; throw new Error('network down'); };
+      await assert.rejects(
+        () => newapi.login('root', 'secret', 'http://192.168.6.229:3000'),
+        (e) => e && e.code !== 'INSECURE_ENDPOINT',
+        '内网 http 登录不被端点策略拦下'
+      );
+      assert.strictEqual(privFetchCalled, 1, '内网 http 登录发出了网络请求');
+      global.fetch = async () => { fetchCalled = true; throw new Error('should not fetch'); };
 
       // ─── P14：secret-store 加密落盘 ────────────────────
       const available = fakeSafeStorage(true);
@@ -146,6 +213,11 @@ function run() {
       const broken = memoryStore({ newapiPassword: 'not-base64-ciphertext' });
       const brokenRead = secretStore.getSecret(broken, fakeSafeStorage(true, { failDecrypt: true }), 'newapiPassword');
       assert.deepStrictEqual(brokenRead, { value: '', encrypted: false, decryptFailed: true });
+
+      // main.js 的保存与启动路径共用 newapi 的判定，不能自己只看 origin（否则内网又弹窗）
+      const mainSrc = fs.readFileSync(path.join(__dirname, '..', 'main.js'), 'utf8');
+      assert.ok(/needsInsecureConfirmation\(/.test(mainSrc), 'main.js 应使用 needsInsecureConfirmation 判定是否弹窗');
+      assert.ok(/await confirmInsecureEndpoint\(win/.test(mainSrc), '公网 http 的确认对话框保留');
 
       // ─── P15：5 个渲染页面都带 CSP ──────────────────────
       const pages = ['about.html', 'detail.html', 'history.html', 'popup.html', 'settings.html'];

@@ -40,7 +40,7 @@ async function ensureSession() {
   if (sessionReady) return;
   const ep = newapi.inspectEndpoint(cfg.baseUrl);
   newapi.setEndpoint(cfg.baseUrl, {
-    allowInsecure: ep.ok && ep.insecure && ep.origin === (store.get('newapiInsecureOrigin') || ''),
+    allowInsecure: ep.ok && ep.insecure && (ep.privateHost || ep.origin === (store.get('newapiInsecureOrigin') || '')),
   });
   await newapi.refresh();
   const s = newapi.getSession();

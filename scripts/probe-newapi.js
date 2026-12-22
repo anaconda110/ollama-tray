@@ -73,7 +73,7 @@ app.whenReady().then(async () => {
 
   const ep = newapi.inspectEndpoint(baseUrl);
   newapi.setEndpoint(baseUrl, {
-    allowInsecure: ep.ok && ep.insecure && ep.origin === (store.get('newapiInsecureOrigin') || ''),
+    allowInsecure: ep.ok && ep.insecure && (ep.privateHost || ep.origin === (store.get('newapiInsecureOrigin') || '')),
   });
   // 优先复用上次留下的 refresh token：/api/user/auth/refresh 不新建服务端会话
   newapi.setSession({

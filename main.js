@@ -132,7 +132,8 @@ const newapiConfig = () => {
     baseUrl,
     username: store.get('newapiUsername') || '',
     password: getNewapiPassword(),
-    allowInsecure: !!(ep.ok && ep.insecure && confirmedOrigin === ep.origin),
+    // 内网明文 http（RFC1918 / 回环 / 链路本地）免确认，不看 newapiInsecureOrigin
+    allowInsecure: !!(ep.ok && ep.insecure && !newapi.needsInsecureConfirmation(ep, confirmedOrigin)),
     hasCreds: !!(baseUrl && store.get('newapiUsername') && getNewapiPassword()),
   };
 };
@@ -637,6 +638,8 @@ async function ensureNewapiSession(force) {
   if (!force && fresh) return newapiToken;
   if (newapiLoginPromise) return newapiLoginPromise;
   newapiLoginPromise = (async () => {
+    // 启动/续期路径：内网 http 由 setEndpoint 自行放行（ep.privateHost），公网 http 才需要
+    // newapiInsecureOrigin 里记录的确认；这里传 cfg.allowInsecure 只是把确认状态带过去。
     newapi.setEndpoint(cfg.baseUrl, { allowInsecure: cfg.allowInsecure });
     if (newapi.getSession().refreshToken) {
       try {
@@ -886,7 +889,8 @@ function showMessageBox(win, options) {
   return win ? dialog.showMessageBox(win, options) : dialog.showMessageBox(options);
 }
 
-// 明文 http 首次保存需要用户显式确认（P13）：确认的 origin 存进 newapiInsecureOrigin，同源后续不再弹。
+// 公网明文 http 首次保存需要用户显式确认（P13）：确认的 origin 存进 newapiInsecureOrigin，同源后续不再弹。
+// 内网 http（RFC1918 / 回环 / 链路本地）不走这里，见 lib/newapi.js 的 isPrivateHost。
 // 渲染层无法自行放行：确认只能来自这个原生对话框。
 async function confirmInsecureEndpoint(win, url) {
   const zh = getLang() === 'zh';
@@ -940,10 +944,11 @@ ipcMain.handle('newapi:saveConfig', async (e, { baseUrl, username, password } = 
       message: '本机安全存储（safeStorage）不可用，拒绝以明文保存 NewAPI 密码',
     };
   }
-  // P13：http 需要用户显式确认；同一 origin 确认过一次后不再重复弹窗
+  // P13 + 内网豁免：公网 http 需要用户显式确认；内网 http（RFC1918 / 回环 / 链路本地）
+  // 同一局域网内已经是私有信道，直接放行，不弹 confirmInsecureEndpoint。
   const confirmedOrigin = store.get('newapiInsecureOrigin') || '';
-  let insecureConfirmed = !ep.insecure || confirmedOrigin === ep.origin;
-  if (ep.insecure && !insecureConfirmed) {
+  let insecureConfirmed = !newapi.needsInsecureConfirmation(ep, confirmedOrigin);
+  if (!insecureConfirmed) {
     insecureConfirmed = await confirmInsecureEndpoint(win, ep.url);
     if (!insecureConfirmed) {
       return { ok: false, error: 'INSECURE_ENDPOINT', requiresConfirmation: true };
@@ -951,7 +956,7 @@ ipcMain.handle('newapi:saveConfig', async (e, { baseUrl, username, password } = 
   }
   // 凭证变更前先吊销本应用旧会话，主动释放服务端会话名额（失败不影响保存）
   try { await newapi.logout(); } catch { /* 忽略：旧会话可能已失效 */ }
-  store.set('newapiInsecureOrigin', ep.insecure && insecureConfirmed ? ep.origin : '');
+  store.set('newapiInsecureOrigin', ep.insecure && !ep.privateHost && insecureConfirmed ? ep.origin : '');
   store.set('newapiBaseUrl', ep.url);
   store.set('newapiUsername', String(username || '').trim());
   setNewapiPassword(pwd);
