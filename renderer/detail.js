@@ -615,6 +615,11 @@ function handleError(code) {
     if (note) note.textContent = '未配置 NewAPI 凭证：请到「设置」页填写 NewAPI 服务器地址、管理员账号与密码。';
     return;
   }
+  if (c.includes('AUTH_SESSION_LIMIT')) {
+    setStatus('登录会话已达上限', 'error');
+    if (note) note.textContent = 'NewAPI 活跃登录会话已达上限：请到 NewAPI 网页端「登录会话」撤销其他会话（或重置密码），再点刷新。';
+    return;
+  }
   setStatus(c ? `错误：${c}` : '获取失败', 'error');
   if (note) note.textContent = `请求 NewAPI 失败（${c || '未知错误'}）。请检查网络与服务器地址后重试。`;
 }
