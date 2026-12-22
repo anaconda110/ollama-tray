@@ -94,7 +94,6 @@ ollama-tray/
 ├── lib/
 │   ├── quota.js       # 配额抓取与归一化（核心）
 │   ├── history.js     # 历史快照读取、重置切分与降采样（核心）
-│   ├── cost.js        # 成本分摊（已停用，保留备用）
 │   ├── newapi.js      # NewAPI 数据源：登录/看板/日志/统计（实验）
 │   └── newapi-view.js # 看板视图聚合：时间桶补齐、按模型汇总（实验，纯函数）
 ├── renderer/   # popup / settings / history / detail（实验） / about
