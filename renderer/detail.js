@@ -27,6 +27,9 @@ const state = {
   logsLoading: false,
   logPage: 1,
   logPageSize: 50,
+  logFilterModel: '',   // 服务端模型过滤（/api/log/ 的 model_name）
+  logSortKey: 'ts',     // 日志表排序键：ts / model / tokens
+  logSortDir: 'desc',   // 日志表排序方向：asc / desc
   hoverIndex: -1,       // 趋势图悬停桶下标
   refreshing: false,
   lastDashboardAt: 0,   // 上次看板数据时间，用于防抖重复请求
@@ -423,6 +426,8 @@ function onChartLeave() {
 }
 
 // ─── 日志表 ───
+// 模型过滤走服务端（model_name，total 随过滤变化）；服务端日志接口无排序参数，
+// 排序对当前页结果集生效，排序键/方向在翻页后保持。
 function renderLogs() {
   const tbody = $('logRows');
   const info = $('logPageInfo');
@@ -431,7 +436,7 @@ function renderLogs() {
   const res = state.logs;
 
   if (!res) {
-    if (tbody) tbody.innerHTML = '<tr><td colspan="8" class="empty">暂无日志</td></tr>';
+    if (tbody) tbody.innerHTML = '<tr><td colspan="9" class="empty">暂无日志</td></tr>';
     if (info) info.textContent = '第 1 / 1 页，共 0 条';
     if (prev) prev.disabled = true;
     if (next) next.disabled = true;
@@ -442,24 +447,23 @@ function renderLogs() {
   const total = Number(res.total) || 0;
   const totalPages = Math.max(1, Math.ceil(total / pageSize));
   const page = Math.max(1, Number(res.page) || state.logPage || 1);
-
-  const filterEl = $('logFilterModel');
-  const filter = filterEl ? String(filterEl.value || '').trim().toLowerCase() : '';
+  const filter = state.logFilterModel;
   const all = Array.isArray(res.items) ? res.items : [];
-  const items = filter
-    ? all.filter((it) => String(it.model || '').toLowerCase().includes(filter))
-    : all;
+  const items = window.LogTable ? window.LogTable.sortLogs(all, state.logSortKey, state.logSortDir) : all;
 
   if (tbody) {
     if (!items.length) {
-      tbody.innerHTML = `<tr><td colspan="8" class="empty">${filter ? '本页没有匹配的模型' : '暂无日志'}</td></tr>`;
+      tbody.innerHTML = `<tr><td colspan="9" class="empty">${filter ? '没有匹配的模型（服务端过滤）' : '暂无日志'}</td></tr>`;
     } else {
       tbody.innerHTML = items.map((it) => {
         const streamText = it.stream ? '流式' : '非流式';
+        const used = (Number(it.prompt) || 0) + (Number(it.completion) || 0);
+        const timeText = window.LogTable ? window.LogTable.formatDateTime(it.ts) : fmtClock(it.ts);
         return `<tr>
-          <td class="time-cell">${escapeHtml(fmtClock(it.ts))}</td>
+          <td class="time-cell">${escapeHtml(timeText)}</td>
           <td class="model-cell" title="${escapeHtml(it.model)}">${escapeHtml(it.model || '–')}</td>
           <td>${escapeHtml(it.tokenName || '–')}</td>
+          <td class="num" title="${escapeHtml(fmtFull(used))}">${fmtNum(used)}</td>
           <td class="num" title="${escapeHtml(fmtFull(it.prompt))}">${fmtNum(it.prompt)}</td>
           <td class="num" title="${escapeHtml(fmtFull(it.completion))}">${fmtNum(it.completion)}</td>
           <td class="num">${escapeHtml(fmtSecs(it.useTime))}</td>
@@ -472,11 +476,34 @@ function renderLogs() {
 
   if (info) {
     let text = `第 ${page} / ${totalPages} 页，共 ${total} 条`;
-    if (filter) text += `（本页匹配 ${items.length} 条）`;
+    if (filter) text += `（服务端过滤：${filter}）`;
     info.textContent = text;
   }
   if (prev) prev.disabled = page <= 1;
   if (next) next.disabled = page >= totalPages;
+}
+
+// 排序表头箭头/aria-sort 指示
+function syncLogSortHeaders() {
+  document.querySelectorAll('#logTable thead th[data-key]').forEach((th) => {
+    const on = th.dataset.key === state.logSortKey;
+    th.classList.toggle('sorted-asc', on && state.logSortDir === 'asc');
+    th.classList.toggle('sorted-desc', on && state.logSortDir === 'desc');
+    if (on) th.setAttribute('aria-sort', state.logSortDir === 'asc' ? 'ascending' : 'descending');
+    else th.removeAttribute('aria-sort');
+  });
+}
+
+function onLogSortClick(key) {
+  if (!window.LogTable || !window.LogTable.SORT_KEYS.includes(key)) return;
+  if (state.logSortKey === key) {
+    state.logSortDir = state.logSortDir === 'asc' ? 'desc' : 'asc';
+  } else {
+    state.logSortKey = key;
+    state.logSortDir = key === 'ts' ? 'desc' : 'asc';
+  }
+  syncLogSortHeaders();
+  if (state.logs) renderLogs();
 }
 
 function setLogBusy(busy) {
@@ -489,6 +516,22 @@ function setLogBusy(busy) {
 }
 
 let logsSeq = 0;
+let logFilterTimer = null;
+
+// 模型过滤：输入防抖 300ms，改过滤条件后回到第 1 页
+function onLogFilterInput() {
+  const el = $('logFilterModel');
+  const value = el ? String(el.value || '').trim() : '';
+  if (logFilterTimer) clearTimeout(logFilterTimer);
+  logFilterTimer = setTimeout(() => {
+    logFilterTimer = null;
+    if (value === state.logFilterModel) return;
+    state.logFilterModel = value;
+    state.logPage = 1;
+    state.logsLoaded = false;
+    if (state.tab === 'logs') void loadLogs(1);
+  }, 300);
+}
 
 async function loadLogs(page) {
   const fn = window.api && window.api.newapiLogs;
@@ -505,7 +548,7 @@ async function loadLogs(page) {
   const info = $('logPageInfo');
   if (info) info.textContent = '加载中…';
   try {
-    const r = await fn({ range, page: targetPage, pageSize: state.logPageSize });
+    const r = await fn({ range, page: targetPage, pageSize: state.logPageSize, model: state.logFilterModel });
     if (seq !== logsSeq) return; // 已有更新的请求，丢弃旧结果
     if (r && r.ok && r.result) {
       ok = true;
@@ -814,7 +857,11 @@ function bindEvents() {
   if (next) next.addEventListener('click', onLogNext);
 
   const filter = $('logFilterModel');
-  if (filter) filter.addEventListener('input', () => renderLogs());
+  if (filter) filter.addEventListener('input', onLogFilterInput);
+
+  document.querySelectorAll('#logTable thead th[data-key]').forEach((th) => {
+    th.addEventListener('click', () => onLogSortClick(th.dataset.key));
+  });
 
   window.addEventListener('resize', scheduleDraw);
   if (typeof ResizeObserver === 'function' && canvas) {
@@ -849,6 +896,7 @@ async function init() {
   bindEvents();
   syncRangeButtons();
   syncSortHeaders();
+  syncLogSortHeaders();
   setTab('dashboard');
   renderEmpty();
 

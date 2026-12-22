@@ -874,7 +874,7 @@ ipcMain.handle('newapi:dashboard', async (_e, range) => dashboardResult(range));
 
 // 使用日志：分页
 ipcMain.handle('newapi:logs', async (_e, opts) => {
-  const { range, page, pageSize } = opts || {};
+  const { range, page, pageSize, model } = opts || {};
   try {
     const win = newapiView.rangeWindow(range, Date.now());
     const result = await withNewapiSession(() => newapi.fetchLogs({
@@ -882,6 +882,8 @@ ipcMain.handle('newapi:logs', async (_e, opts) => {
       endMs: win.endMs,
       page: Math.max(1, Math.round(Number(page) || 1)),
       pageSize: Math.min(200, Math.max(1, Math.round(Number(pageSize) || 50))),
+      // 服务端模型过滤（model_name），total 随过滤变化
+      model: String(model || '').trim().slice(0, 100),
     }));
     return { ok: true, result };
   } catch (e) {
