@@ -116,9 +116,10 @@
           <table id="logTable">
             <thead>
               <tr>
-                <th>时间</th>
-                <th>模型</th>
+                <th data-key="ts">时间</th>
+                <th data-key="model">模型</th>
                 <th>令牌</th>
+                <th class="num" data-key="tokens">用量</th>
                 <th class="num">prompt</th>
                 <th class="num">completion</th>
                 <th class="num">耗时</th>
@@ -144,6 +145,7 @@
 
   <script src="quota-format.js"></script>
   <script src="auto-refresh.js"></script>
+  <script src="log-table.js"></script>
   <script src="detail.js"></script>
 </body>
 </html>

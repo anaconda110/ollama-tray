@@ -112,6 +112,7 @@ app.whenReady().then(async () => {
         startMs: win.startMs, endMs: win.endMs,
         page: (opts && opts.page) || 1,
         pageSize: (opts && opts.pageSize) || 20,
+        model: (opts && opts.model) || '',
       });
       return { ok: true, result };
     } catch (e) {
