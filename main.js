@@ -5,6 +5,7 @@ const Store = require('electron-store');
 const { fetchQuota, setSecureKey, getApiKey, initStore, setFetchImpl, validateApiKey } = require('./lib/quota');
 const newapi = require('./lib/newapi');
 const newapiView = require('./lib/newapi-view');
+const dashboardLib = require('./lib/dashboard');
 const historyLib = require('./lib/history');
 const detailTab = require('./lib/detail-tab');
 const { writeBatch, writeIfChanged, buildSnapshot } = require('./lib/store-batch');
@@ -618,55 +619,35 @@ async function ensureNewapiSession(force) {
 // 统一请求包装：token 过期（401）时清 access token 并续期（refresh 优先）后重试一次
 async function withNewapiSession(fn) {
   await ensureNewapiSession(false);
+  const usedToken = newapi.getAccessToken();
   try {
     return await fn();
   } catch (e) {
     if (!isNewapiAuthError(e)) throw e;
-    resetNewapiSession();
-    await ensureNewapiSession(true);
+    // 看板三路并发时可能同时收到 401：晚到的 401 不再清掉别人刚续上的 token，
+    // 否则会多走一次 refresh；直接用新 token 重试
+    if (newapi.getAccessToken() === usedToken) {
+      resetNewapiSession();
+      await ensureNewapiSession(true);
+    }
     return await fn();
   }
 }
 
 // ─── NewAPI 数据看板聚合 ────────────────────────────────
-// rangeWindow 计算时间窗口 → 拉全局看板 + 统计 → buildView 归一化
-async function buildDashboardView(range, nowMs) {
-  const at = nowMs || Date.now();
-  const win = newapiView.rangeWindow(range, at);
-  const rows = await withNewapiSession(() =>
-    newapi.fetchDashboard({ startMs: win.startMs, endMs: win.endMs, interval: win.interval })
-  );
-  let stat = null;
-  try {
-    stat = await withNewapiSession(() =>
-      newapi.fetchLogStat({ startMs: win.startMs, endMs: win.endMs })
-    );
-  } catch (e) {
-    // stat 仅用于 rpm/tpm 总览，失败不阻断看板
-    log(`newapi stat failed: ${e && e.message || e}`);
-  }
-  return newapiView.buildView({
-    rows: Array.isArray(rows) ? rows : [],
-    range: win.range,
-    startMs: win.startMs,
-    endMs: win.endMs,
-    interval: win.interval,
-    stat,
-    nowMs: at,
-  });
-}
-
-// 看板 IPC 共用：成功返回 { ok, view, user }，失败返回 { ok:false, code }
+// 看板 IPC 共用：dashboard/stat/self 三路并发（3 RTT → 1 RTT），成功返回
+// { ok, view, user }，失败返回 { ok:false, code }；stat/self 失败不阻断看板
 async function dashboardResult(range) {
   try {
-    const view = await buildDashboardView(range, Date.now());
-    // 剩余额度卡随看板一起刷新（quota/usedQuota 来自 /api/user/self）
-    let user = null;
-    try {
-      user = await withNewapiSession(() => newapi.fetchSelf());
-    } catch (e) {
-      log(`newapi self failed: ${e && e.message || e}`);
-    }
+    const { view, user } = await dashboardLib.loadDashboard({
+      range,
+      nowMs: Date.now(),
+      fetchDashboard: (p) => withNewapiSession(() => newapi.fetchDashboard(p)),
+      fetchLogStat: (p) => withNewapiSession(() => newapi.fetchLogStat(p)),
+      // 剩余额度卡随看板一起刷新（quota/usedQuota 来自 /api/user/self）
+      fetchSelf: () => withNewapiSession(() => newapi.fetchSelf()),
+      onError: (kind, e) => log(`newapi ${kind} failed: ${e && e.message || e}`),
+    });
     broadcastDetailUpdate({ view, user });
     return { ok: true, view, user };
   } catch (e) {
