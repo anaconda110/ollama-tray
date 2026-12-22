@@ -20,6 +20,8 @@ header { display: flex; gap: 14px; align-items: center; margin-bottom: 24px; }
 .subtitle { margin-top: 4px; color: #8a7e7e; font-size: 13px; }
 
 .form { flex: 1; }
+.form--section { margin-top: 16px; border-top: 1px solid #f0eae8; padding-top: 16px; }
+.form-title { font-weight: 600; display: block; margin-bottom: 8px; }
 .form label { display: block; font-size: 14px; font-weight: 600; margin-bottom: 8px; }
 input[type="password"] {
   width: 100%;

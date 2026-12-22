@@ -64,7 +64,7 @@ function run() {
 
   return (async () => {
     try {
-      newapi.setEndpoint('http://fake:3000');
+      newapi.setEndpoint('https://fake:3000');
       await newapi.login('u', 'p');
 
       const p1 = await newapi.fetchLogs({ startMs: 0, endMs: 7200000, page: 1, pageSize: 50, model: 'sensenova-6.9-flash' });

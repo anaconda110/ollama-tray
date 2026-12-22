@@ -2,6 +2,7 @@
 <html lang="zh-CN">
 <head>
   <meta charset="UTF-8">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <link rel="stylesheet" href="popup.css">
 </head>
@@ -32,7 +33,7 @@
         <span class="bar-pct" id="pct5h">0%</span>
       </div>
       <div class="bar-track bar-track--pink">
-        <div class="bar-fill" id="fill5h" style="width:0%"></div>
+        <div class="bar-fill" id="fill5h"></div>
       </div>
       <div class="bar-reset">
         <span id="reset5h">--</span> <span id="reset5hSuffix">后重置</span>
@@ -45,7 +46,7 @@
         <span class="bar-pct" id="pctWeek">0%</span>
       </div>
       <div class="bar-track bar-track--orange">
-        <div class="bar-fill" id="fillWeek" style="width:0%"></div>
+        <div class="bar-fill" id="fillWeek"></div>
       </div>
       <div class="bar-reset">
         <span id="resetWeek">--</span> <span id="resetWeekSuffix" data-i18n="resetSuffix">后重置</span>

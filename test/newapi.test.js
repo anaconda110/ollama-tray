@@ -259,7 +259,7 @@ function run() {
 
   return (async () => {
     try {
-      newapi.setEndpoint('http://fake:3000/');
+      newapi.setEndpoint('https://fake:3000/');
       const loginRes = await newapi.login('u', 'p');
       assert.strictEqual(loginRes.token, 'test-token');
 
